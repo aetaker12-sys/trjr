@@ -1,0 +1,38 @@
+name: tradedesk-pro
+
+services:
+  app:
+    build:
+      context: .
+    image: tradedesk-pro:1.9
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${TRADEDESK_PORT:-5050}:5050"
+    environment:
+      PORT: "5050"
+      TRADEDESK_ENV: production
+      TRADEDESK_DATA_DIR: /app/data
+      TRADEDESK_AUTH_ENABLED: "${TRADEDESK_AUTH_ENABLED:-true}"
+      TRADEDESK_USERNAME: "${TRADEDESK_USERNAME:?Set TRADEDESK_USERNAME in .env}"
+      TRADEDESK_PASSWORD: "${TRADEDESK_PASSWORD:?Set TRADEDESK_PASSWORD in .env}"
+      TRADEDESK_API_TOKEN: "${TRADEDESK_API_TOKEN:-}"
+      TRADEDESK_TRUST_PROXY: "${TRADEDESK_TRUST_PROXY:-false}"
+      TRADEDESK_MAX_UPLOAD_MB: "${TRADEDESK_MAX_UPLOAD_MB:-30}"
+    volumes:
+      - tradedesk-data:/app/data
+      - ./data:/seed-data:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5050/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  tradedesk-data:

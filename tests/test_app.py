@@ -1,0 +1,249 @@
+import base64
+import csv
+import importlib
+import os
+import tempfile
+import unittest
+import io
+from pypdf import PdfWriter
+
+
+_temp_data = tempfile.TemporaryDirectory()
+_temp_mt5 = tempfile.TemporaryDirectory()
+os.environ.update({
+    "TRADEDESK_ENV": "production",
+    "TRADEDESK_AUTH_ENABLED": "true",
+    "TRADEDESK_DATA_DIR": _temp_data.name,
+    "TRADEDESK_MT5_DROP": _temp_mt5.name,
+    "TRADEDESK_USERNAME": "test-user",
+    "TRADEDESK_PASSWORD": "test-password",
+    "TRADEDESK_API_TOKEN": "test-api-token",
+})
+application = importlib.import_module("app")
+
+
+class DeploymentTests(unittest.TestCase):
+    def setUp(self):
+        self.client = application.app.test_client()
+
+    @staticmethod
+    def basic_header(username="test-user", password="test-password"):
+        value = base64.b64encode(f"{username}:{password}".encode()).decode()
+        return {"Authorization": f"Basic {value}"}
+
+    def test_healthcheck_is_public(self):
+        response = self.client.get("/healthz")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, {"status": "ok"})
+
+    def test_private_routes_require_authentication(self):
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 401)
+        self.assertIn("Basic", response.headers["WWW-Authenticate"])
+
+    def test_basic_auth_opens_application(self):
+        response = self.client.get("/", headers=self.basic_header())
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"TradeDesk Pro", response.data)
+
+    def test_authentication_can_be_disabled(self):
+        original = application.AUTH_ENABLED
+        application.AUTH_ENABLED = False
+        try:
+            response = self.client.get("/")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(b"TradeDesk Pro", response.data)
+        finally:
+            application.AUTH_ENABLED = original
+
+    def test_api_token_is_supported(self):
+        response = self.client.get("/api/summary", headers={"X-API-Key": "test-api-token"})
+        self.assertEqual(response.status_code, 200)
+
+    def test_mt5_sync_imports_automatic_performance_metrics(self):
+        manifest = os.path.join(_temp_mt5.name, "history.csv")
+        row = {
+            "ticket": "auto-metrics-1", "position_id": "991", "symbol": "XAUUSD",
+            "timeframe": "M5", "side": "BUY", "volume": "0.10",
+            "open_time": "2026-11-27 10:00:00", "close_time": "2026-11-27 10:45:00",
+            "entry": "3500", "exit": "3510", "sl": "3495", "tp": "3515",
+            "profit": "100", "commission": "-2", "swap": "0",
+            "balance_before": "10000", "balance_after": "10098",
+            "risk_amount": "50", "risk_percent": "0.5", "margin_used": "875",
+            "rr_planned": "3", "duration_minutes": "45", "mfe": "130", "mae": "25",
+            "setup": "", "session": "", "source": "MT5", "trade_status": "Closed",
+            "screenshot": "position_991_M5_v210_context.png",
+        }
+        with open(os.path.join(_temp_mt5.name, row["screenshot"]), "wb") as image:
+            image.write(b"\x89PNG\r\n\x1a\n")
+        with open(manifest, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=row.keys())
+            writer.writeheader()
+            writer.writerow(row)
+        response = self.client.post("/api/mt5/sync", headers=self.basic_header())
+        self.assertEqual(response.status_code, 200)
+        trades = self.client.get("/api/trades", headers=self.basic_header()).json
+        trade = next(item for item in trades if item["ticket"] == "auto-metrics-1")
+        self.assertEqual(trade["balance_before"], 10000)
+        self.assertEqual(trade["balance_after"], 10098)
+        self.assertEqual(trade["risk_amount"], 50)
+        self.assertEqual(trade["margin_used"], 875)
+        self.assertEqual(trade["mfe"], 130)
+        self.assertEqual(trade["mae"], 25)
+        screenshots = self.client.get(
+            f"/api/trades/{trade['id']}/screenshots", headers=self.basic_header()).json
+        self.assertEqual(len(screenshots), 1)
+        deleted = self.client.delete(
+            f"/api/screenshots/{screenshots[0]['id']}", headers=self.basic_header())
+        self.assertEqual(deleted.status_code, 200)
+        self.client.post("/api/mt5/sync", headers=self.basic_header())
+        screenshots = self.client.get(
+            f"/api/trades/{trade['id']}/screenshots", headers=self.basic_header()).json
+        self.assertEqual(screenshots, [])
+
+    def test_cross_origin_write_is_rejected(self):
+        headers = self.basic_header() | {"Origin": "https://attacker.example"}
+        response = self.client.post("/api/checklist", json={"title": "bad"}, headers=headers)
+        self.assertEqual(response.status_code, 403)
+
+    def test_security_headers_are_present(self):
+        response = self.client.get("/api/summary", headers=self.basic_header())
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    def test_statement_import_preview_commit_audit_and_undo(self):
+        payload=("Ticket,Symbol,Side,Volume,Open Time,Close Time,Open Price,Close Price,Profit,Commission\n"
+                 "file-import-1001,EURUSD,BUY,0.20,2026-11-20 10:00:00,2026-11-20 11:00:00,1.10,1.11,200,-4\n").encode()
+        preview=self.client.post("/api/imports/preview",data={"file":(io.BytesIO(payload),"statement.csv")},
+          content_type="multipart/form-data",headers=self.basic_header())
+        self.assertEqual(preview.status_code,200)
+        self.assertEqual(preview.json["detected"],1)
+        committed=self.client.post("/api/imports",data={"file":(io.BytesIO(payload),"statement.csv")},
+          content_type="multipart/form-data",headers=self.basic_header())
+        self.assertEqual(committed.status_code,200)
+        self.assertEqual(committed.json["imported"],1)
+        batch_id=committed.json["batch_id"]
+        trades=self.client.get("/api/trades",headers=self.basic_header()).json
+        trade=next(item for item in trades if item["ticket"]=="file-import-1001")
+        events=self.client.get(f"/api/trades/{trade['id']}/events",headers=self.basic_header()).json
+        self.assertEqual(events[0]["event_type"],"import")
+        duplicate=self.client.post("/api/imports",data={"file":(io.BytesIO(payload),"statement.csv")},
+          content_type="multipart/form-data",headers=self.basic_header())
+        self.assertEqual(duplicate.status_code,409)
+        undone=self.client.delete(f"/api/imports/{batch_id}",headers=self.basic_header())
+        self.assertEqual(undone.status_code,200)
+        self.assertEqual(undone.json["removed"],1)
+
+    def test_manual_updates_create_activity_history(self):
+        created=self.client.post("/api/trades",json={"ticket":"manual-audit-1","symbol":"XAUUSD","side":"BUY","source":"manual"},headers=self.basic_header())
+        self.assertEqual(created.status_code,200)
+        tid=created.json["id"]
+        updated=self.client.patch(f"/api/trades/{tid}",json={"setup":"Breakout","emotion_before":"Focused"},headers=self.basic_header())
+        self.assertEqual(updated.status_code,200)
+        events=self.client.get(f"/api/trades/{tid}/events",headers=self.basic_header()).json
+        self.assertEqual(len(events),2)
+        self.assertEqual(events[0]["event_type"],"review")
+
+    def test_summary_only_pdf_does_not_fabricate_trades(self):
+        stream=io.BytesIO()
+        writer=PdfWriter()
+        writer.add_blank_page(width=300,height=300)
+        writer.write(stream)
+        stream.seek(0)
+        preview=self.client.post("/api/imports/preview",data={"file":(stream,"mobile-report.pdf")},
+          content_type="multipart/form-data",headers=self.basic_header())
+        self.assertEqual(preview.status_code,200)
+        self.assertEqual(preview.json["detected"],0)
+        self.assertTrue(preview.json["warnings"])
+
+    def test_accounts_scoping_bookmarks_and_soft_trash(self):
+        headers = self.basic_header()
+        account = self.client.post("/api/accounts", json={
+            "name": "Scoped Test Account", "broker": "Demo", "initial_balance": 25000
+        }, headers=headers)
+        self.assertEqual(account.status_code, 200)
+        account_id = account.json["id"]
+        trade = self.client.post("/api/trades", json={
+            "ticket": "scoped-trade-1", "symbol": "EURUSD", "side": "BUY",
+            "profit": 75, "account_id": account_id, "source": "manual"
+        }, headers=headers)
+        trade_id = trade.json["id"]
+        self.client.patch(f"/api/trades/{trade_id}", json={"bookmarked": 1}, headers=headers)
+        bookmarked = self.client.get("/api/trades?bookmarked=1", headers=headers).json
+        self.assertIn(trade_id, [row["id"] for row in bookmarked])
+        scoped = self.client.get(f"/api/summary?account_id={account_id}", headers=headers).json
+        self.assertEqual(scoped["net"], 75)
+        removed = self.client.post(f"/api/trades/{trade_id}/trash", headers=headers)
+        self.assertEqual(removed.status_code, 200)
+        self.assertNotIn(trade_id, [row["id"] for row in self.client.get("/api/trades", headers=headers).json])
+        self.assertIn(trade_id, [row["id"] for row in self.client.get("/api/trades?trash=1", headers=headers).json])
+        self.client.post(f"/api/trades/{trade_id}/restore", headers=headers)
+
+    def test_advanced_analytics_and_no_trade_day(self):
+        headers = self.basic_header()
+        response = self.client.get("/api/analytics/advanced", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue({"overview", "equity", "execution", "risk", "psychology", "rankings", "insights"}.issubset(response.json))
+        saved = self.client.post("/api/no-trade-days", json={
+            "day": "2026-11-28", "reason": "High-impact news", "lesson": "Protected capital"
+        }, headers=headers)
+        self.assertEqual(saved.status_code, 200)
+        days = self.client.get("/api/no-trade-days", headers=headers).json
+        self.assertTrue(any(row["day"] == "2026-11-28" for row in days))
+
+    def test_professional_notes_and_voice_note(self):
+        headers = self.basic_header()
+        note = self.client.post("/api/notes", json={
+            "title": "Weekly hypothesis", "body": "Wait for confirmation", "category": "Review", "pinned": True
+        }, headers=headers)
+        self.assertEqual(note.status_code, 200)
+        note_id = note.json["id"]
+        updated = self.client.patch(f"/api/notes/{note_id}", json={"body": "Updated lesson"}, headers=headers)
+        self.assertEqual(updated.status_code, 200)
+        notes = self.client.get("/api/notes", headers=headers).json
+        self.assertEqual(next(row for row in notes if row["id"] == note_id)["body"], "Updated lesson")
+        voice = self.client.post("/api/voice", data={
+            "title": "Post trade thought", "file": (io.BytesIO(b"RIFFtest-audio"), "note.wav")
+        }, content_type="multipart/form-data", headers=headers)
+        self.assertEqual(voice.status_code, 200)
+        self.assertIn(voice.json["id"], [row["id"] for row in self.client.get("/api/voice", headers=headers).json])
+
+    def test_candle_replay_can_convert_to_journal(self):
+        headers = self.basic_header()
+        candles = [{
+            "time": f"2026-11-28 10:{index:02d}", "open": 100 + index,
+            "high": 101.5 + index, "low": 99.5 + index, "close": 101 + index, "volume": 10
+        } for index in range(20)]
+        run = self.client.post("/api/backtests", json={
+            "name": "Replay API test", "symbol": "XAUUSD", "timeframe": "M5", "candles": candles
+        }, headers=headers)
+        self.assertEqual(run.status_code, 200)
+        run_id = run.json["id"]
+        simulated = self.client.post(f"/api/backtests/{run_id}/trades", json={
+            "side": "BUY", "entry_index": 2, "exit_index": 6, "volume": 1
+        }, headers=headers)
+        self.assertEqual(simulated.status_code, 200)
+        converted = self.client.post(f"/api/backtests/{run_id}/convert", json={}, headers=headers)
+        self.assertEqual(converted.json["imported"], 1)
+        trades = self.client.get("/api/trades", headers=headers).json
+        self.assertTrue(any(row["source"] == "Backtest" and row["ticket"].startswith(f"BT-{run_id}-") for row in trades))
+
+    def test_prop_challenge_and_public_coach_report(self):
+        headers = self.basic_header()
+        accounts = self.client.get("/api/accounts", headers=headers).json
+        challenge = self.client.post("/api/prop-challenges", json={
+            "name": "Evaluation Test", "account_id": accounts[0]["id"], "initial_balance": 10000,
+            "profit_target": 1000, "max_daily_loss": 500, "max_total_drawdown": 1000
+        }, headers=headers)
+        self.assertEqual(challenge.status_code, 200)
+        self.assertIn(challenge.json["id"], [row["id"] for row in self.client.get("/api/prop-challenges", headers=headers).json])
+        link = self.client.post("/api/coach-links", json={"days": 3}, headers=headers)
+        self.assertEqual(link.status_code, 200)
+        path = "/share/" + link.json["url"].rsplit("/", 1)[-1]
+        public = self.client.get(path)
+        self.assertEqual(public.status_code, 200)
+        self.assertIn(b"TradeDesk", public.data)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,21 @@
+{
+  "name": "TradeDesk Pro",
+  "short_name": "TradeDesk",
+  "description": "ژورنال حرفه‌ای، تحلیل رفتار و تمرین معامله‌گری",
+  "lang": "fa",
+  "dir": "rtl",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#07131a",
+  "theme_color": "#07131a",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

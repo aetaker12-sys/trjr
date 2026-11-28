@@ -1,17 +1,104 @@
-from flask import Flask, render_template, request, jsonify, send_file, send_from_directory
+from flask import Flask, Response, render_template, request, jsonify, send_file, send_from_directory
 from werkzeug.utils import secure_filename
-from datetime import datetime, date
+from werkzeug.middleware.proxy_fix import ProxyFix
+from datetime import datetime, date, timedelta
 from pathlib import Path
-import sqlite3, os, csv, io, json, shutil
+from contextlib import contextmanager
+from dotenv import load_dotenv
+from html.parser import HTMLParser
+import sqlite3, os, csv, io, hmac, shutil, json, hashlib, re, math, secrets, mimetypes
+
+try:
+    from pypdf import PdfReader
+except ImportError:  # The app still starts; the import screen explains the missing parser.
+    PdfReader=None
+try:
+    from openpyxl import load_workbook
+except ImportError:
+    load_workbook=None
+
 ROOT=Path(__file__).resolve().parent
-DB=ROOT/"data"/"tradedesk_pro.db"
-SHOTS=ROOT/"data"/"screenshots"; SHOTS.mkdir(parents=True,exist_ok=True)
+load_dotenv(ROOT/".env",override=False)
+ENVIRONMENT=os.environ.get("TRADEDESK_ENV","development").strip().lower()
+DATA_DIR=Path(os.environ.get("TRADEDESK_DATA_DIR",str(ROOT/"data"))).expanduser().resolve()
+DB=DATA_DIR/"tradedesk_pro.db"
+SHOTS=DATA_DIR/"screenshots"
+IMPORTS=DATA_DIR/"imports"
+VOICE=DATA_DIR/"voice"
+DATA_DIR.mkdir(parents=True,exist_ok=True); SHOTS.mkdir(parents=True,exist_ok=True); IMPORTS.mkdir(parents=True,exist_ok=True); VOICE.mkdir(parents=True,exist_ok=True)
 MT5_DROP=Path(os.environ.get("TRADEDESK_MT5_DROP", str(Path(os.environ.get("APPDATA", str(Path.home())))/"MetaQuotes"/"Terminal"/"Common"/"Files"/"TradeDeskPro")))
-app=Flask(__name__); app.config["MAX_CONTENT_LENGTH"]=30*1024*1024
+AUTH_USER=os.environ.get("TRADEDESK_USERNAME","")
+AUTH_PASSWORD=os.environ.get("TRADEDESK_PASSWORD","")
+API_TOKEN=os.environ.get("TRADEDESK_API_TOKEN","")
+AUTH_ENABLED=os.environ.get("TRADEDESK_AUTH_ENABLED","true" if ENVIRONMENT=="production" else "false").lower() in ("1","true","yes","on")
+if bool(AUTH_USER) != bool(AUTH_PASSWORD):
+    raise RuntimeError("TRADEDESK_USERNAME and TRADEDESK_PASSWORD must be set together")
+if ENVIRONMENT == "production" and AUTH_ENABLED and not (AUTH_USER and AUTH_PASSWORD):
+    raise RuntimeError("Production requires TRADEDESK_USERNAME and TRADEDESK_PASSWORD")
+
+app=Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"]=int(os.environ.get("TRADEDESK_MAX_UPLOAD_MB","30"))*1024*1024
+if os.environ.get("TRADEDESK_TRUST_PROXY","").lower() in ("1","true","yes"):
+    app.wsgi_app=ProxyFix(app.wsgi_app,x_for=1,x_proto=1,x_host=1)
+
+def _same(left,right):
+    return bool(left) and bool(right) and hmac.compare_digest(str(left).encode(),str(right).encode())
+
+def _authorized():
+    if not AUTH_ENABLED or not (AUTH_USER or API_TOKEN):
+        return True
+    auth=request.authorization
+    if AUTH_USER and auth and auth.type.lower()=="basic" and _same(auth.username,AUTH_USER) and _same(auth.password,AUTH_PASSWORD):
+        return True
+    if API_TOKEN:
+        header=request.headers.get("Authorization","")
+        bearer=header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if _same(bearer,API_TOKEN) or _same(request.headers.get("X-API-Key",""),API_TOKEN):
+            return True
+    return False
+
+@app.before_request
+def require_authentication():
+    if request.path=="/healthz" or request.path.startswith("/share/"):
+        return None
+    if not _authorized():
+        return Response("Authentication required",401,{"WWW-Authenticate":'Basic realm="TradeDesk Pro", charset="UTF-8"'})
+    origin=request.headers.get("Origin")
+    if request.method in ("POST","PUT","PATCH","DELETE") and origin:
+        expected=f"{request.scheme}://{request.host}"
+        if origin.rstrip("/") != expected:
+            return jsonify(error="cross-origin request rejected"),403
+    return None
+
+@app.after_request
+def security_headers(response):
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["X-Frame-Options"]="DENY"
+    response.headers["Referrer-Policy"]="no-referrer"
+    response.headers["Permissions-Policy"]="camera=(self), microphone=(self), geolocation=()"
+    if request.path.startswith(("/api/","/screenshots/")):
+        response.headers["Cache-Control"]="no-store"
+    if request.is_secure:
+        response.headers["Strict-Transport-Security"]="max-age=31536000; includeSubDomains"
+    return response
+
+@contextmanager
 def conn():
-    c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
+    c=sqlite3.connect(DB,timeout=30)
+    c.row_factory=sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    c.execute("PRAGMA busy_timeout=30000")
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
 def init():
     with conn() as c:
+        c.execute("PRAGMA journal_mode=WAL")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS trades(
           id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT UNIQUE, position_id TEXT,
@@ -38,6 +125,54 @@ def init():
           id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER NOT NULL,
           filename TEXT NOT NULL, caption TEXT DEFAULT '', created_at TEXT,
           FOREIGN KEY(trade_id) REFERENCES trades(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS deleted_screenshots(
+          filename TEXT PRIMARY KEY, deleted_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS trade_events(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER NOT NULL,
+          event_type TEXT NOT NULL, title TEXT NOT NULL, details TEXT DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(trade_id) REFERENCES trades(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS import_batches(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT NOT NULL, file_hash TEXT UNIQUE,
+          source_type TEXT, status TEXT, imported_count INTEGER DEFAULT 0,
+          duplicate_count INTEGER DEFAULT 0, rejected_count INTEGER DEFAULT 0,
+          warnings TEXT DEFAULT '[]', created_at TEXT NOT NULL, undone_at TEXT);
+        CREATE TABLE IF NOT EXISTS playbooks(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
+          description TEXT DEFAULT '', rules TEXT DEFAULT '[]', active INTEGER DEFAULT 1,
+          created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS accounts(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
+          broker TEXT DEFAULT '', currency TEXT DEFAULT 'USD', initial_balance REAL DEFAULT 0,
+          color TEXT DEFAULT '#35d6a3', is_default INTEGER DEFAULT 0, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS no_trade_days(
+          day TEXT PRIMARY KEY, reason TEXT DEFAULT '', lesson TEXT DEFAULT '', created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS voice_notes(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER, title TEXT DEFAULT '',
+          filename TEXT NOT NULL, mime TEXT DEFAULT 'audio/webm', duration REAL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(trade_id) REFERENCES trades(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS economic_events(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, event_time TEXT NOT NULL, currency TEXT DEFAULT '',
+          impact TEXT DEFAULT 'medium', title TEXT NOT NULL, note TEXT DEFAULT '', created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS prop_challenges(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, account_id INTEGER,
+          initial_balance REAL DEFAULT 0, profit_target REAL DEFAULT 0,
+          max_daily_loss REAL DEFAULT 0, max_total_drawdown REAL DEFAULT 0,
+          start_date TEXT, end_date TEXT, active INTEGER DEFAULT 1, created_at TEXT NOT NULL,
+          FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE SET NULL);
+        CREATE TABLE IF NOT EXISTS backtest_runs(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, symbol TEXT NOT NULL,
+          timeframe TEXT DEFAULT 'M5', initial_balance REAL DEFAULT 10000,
+          balance REAL DEFAULT 10000, candles TEXT NOT NULL DEFAULT '[]', status TEXT DEFAULT 'active',
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS backtest_trades(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, side TEXT NOT NULL,
+          entry_index INTEGER NOT NULL, exit_index INTEGER, entry REAL NOT NULL, exit REAL,
+          volume REAL DEFAULT 1, profit REAL DEFAULT 0, setup TEXT DEFAULT '', created_at TEXT NOT NULL,
+          FOREIGN KEY(run_id) REFERENCES backtest_runs(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS coach_links(
+          token TEXT PRIMARY KEY, expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
         """)
         # Migrate older local databases without deleting existing records.
         existing={r[1] for r in c.execute("PRAGMA table_info(trades)").fetchall()}
@@ -50,8 +185,18 @@ def init():
           "margin_used":"REAL DEFAULT 0", "emotion_during":"TEXT",
           "entry_trigger":"TEXT", "exit_type":"TEXT", "mistake_category":"TEXT",
           "execution_grade":"TEXT", "confluence_score":"INTEGER DEFAULT 0", "mfe":"REAL DEFAULT 0", "mae":"REAL DEFAULT 0"
+          ,"import_batch_id":"INTEGER DEFAULT NULL", "import_confidence":"REAL DEFAULT 1",
+          "account_name":"TEXT DEFAULT ''", "broker":"TEXT DEFAULT ''",
+          "account_id":"INTEGER DEFAULT NULL", "bookmarked":"INTEGER DEFAULT 0",
+          "deleted_at":"TEXT DEFAULT NULL"
         }.items():
           if name not in existing: c.execute(f"ALTER TABLE trades ADD COLUMN {name} {decl}")
+        notes_existing={r[1] for r in c.execute("PRAGMA table_info(notes)").fetchall()}
+        for name,decl in {"category":"TEXT DEFAULT 'General'","pinned":"INTEGER DEFAULT 0","updated_at":"TEXT DEFAULT ''"}.items():
+            if name not in notes_existing: c.execute(f"ALTER TABLE notes ADD COLUMN {name} {decl}")
+        review_existing={r[1] for r in c.execute("PRAGMA table_info(daily_reviews)").fetchall()}
+        for name,decl in {"sleep":"INTEGER DEFAULT 0","energy":"INTEGER DEFAULT 0","stress":"INTEGER DEFAULT 0","readiness":"INTEGER DEFAULT 0","lesson":"TEXT DEFAULT ''"}.items():
+            if name not in review_existing: c.execute(f"ALTER TABLE daily_reviews ADD COLUMN {name} {decl}")
         # Bring forward screenshots saved by earlier versions into the gallery.
         c.execute("INSERT INTO trade_screenshots(trade_id,filename,caption,created_at) SELECT id,screenshot,'Imported legacy screenshot',COALESCE(created_at,?) FROM trades WHERE COALESCE(screenshot,'')<>'' AND NOT EXISTS (SELECT 1 FROM trade_screenshots s WHERE s.trade_id=trades.id AND s.filename=trades.screenshot)",(datetime.now().isoformat(timespec="seconds"),))
         if not c.execute("SELECT COUNT(*) FROM checklist").fetchone()[0]:
@@ -59,8 +204,57 @@ def init():
              ("Higher-timeframe bias confirmed",),("Setup matches the trading plan",),
              ("Risk is within predefined limit",),("Entry, invalidation and target are clear",),
              ("No conflicting high-impact news",)])
+        if not c.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]:
+            c.execute("INSERT INTO accounts(name,currency,is_default,created_at) VALUES('Main account','USD',1,?)",(now_iso() if 'now_iso' in globals() else datetime.now().isoformat(timespec='seconds'),))
+        default_account=c.execute("SELECT id FROM accounts ORDER BY is_default DESC,id LIMIT 1").fetchone()
+        if default_account:
+            c.execute("UPDATE trades SET account_id=? WHERE account_id IS NULL",(default_account[0],))
 init()
 def rowdict(r): return dict(r)
+
+def now_iso(): return datetime.now().isoformat(timespec="seconds")
+
+def record_event(c,trade_id,event_type,title,details=None):
+    c.execute("INSERT INTO trade_events(trade_id,event_type,title,details,created_at) VALUES(?,?,?,?,?)",
+      (trade_id,event_type,title,json.dumps(details or {},ensure_ascii=False),now_iso()))
+
+def clean_symbol(value):
+    value=re.sub(r"[^A-Za-z0-9._-]","",str(value or "").upper())
+    # Common broker suffixes are preserved in the raw trade but ignored for matching.
+    return value
+
+def canonical_symbol(value):
+    symbol=clean_symbol(value)
+    base=re.split(r"[._-]",symbol,1)[0]
+    aliases={"GOLD":"XAUUSD","SILVER":"XAGUSD","DJ30":"US30","DJI":"US30","USTEC":"NAS100","NASDAQ":"NAS100"}
+    return aliases.get(base,base)
+
+def to_float(value,default=0.0):
+    if value is None: return default
+    text=str(value).strip().replace("\u00a0","").replace(" ","")
+    text=re.sub(r"[^0-9,().+\-]","",text)
+    if text.startswith("(") and text.endswith(")"): text="-"+text[1:-1]
+    if text.count(",")==1 and "." not in text: text=text.replace(",",".")
+    else: text=text.replace(",","")
+    try: return float(text)
+    except (ValueError,TypeError): return default
+
+def normalize_time(value):
+    text=str(value or "").strip()
+    if not text: return ""
+    text=text.replace(".","-").replace("/","-")
+    for fmt in ("%Y-%m-%d %H:%M:%S","%Y-%m-%d %H:%M","%Y-%m-%d","%m-%d-%Y %H:%M:%S","%d-%m-%Y %H:%M:%S"):
+        try: return datetime.strptime(text,fmt).isoformat(sep=" ",timespec="seconds")
+        except ValueError: pass
+    try: return datetime.fromisoformat(text.replace("Z","+00:00")).isoformat(sep=" ",timespec="seconds")
+    except ValueError: return text
+@app.get("/healthz")
+def healthz():
+    try:
+        with conn() as c: c.execute("SELECT 1").fetchone()
+        return jsonify(status="ok")
+    except sqlite3.Error:
+        return jsonify(status="unhealthy"),503
 @app.get("/")
 def home(): return render_template("index.html")
 @app.get("/api/health")
@@ -71,20 +265,28 @@ def health():
 @app.get("/api/trades")
 def get_trades():
     q=request.args.get("q","").strip(); setup=request.args.get("setup",""); symbol=request.args.get("symbol","")
-    sql="SELECT * FROM trades WHERE 1=1"; args=[]
+    account_id=request.args.get("account_id","").strip(); trash=request.args.get("trash","").lower() in ("1","true","yes")
+    bookmarked=request.args.get("bookmarked","").lower() in ("1","true","yes")
+    sql="SELECT * FROM trades WHERE "+("deleted_at IS NOT NULL" if trash else "deleted_at IS NULL"); args=[]
     if q: sql+=" AND (symbol LIKE ? OR thesis LIKE ? OR review LIKE ? OR ticket LIKE ? OR tags LIKE ? OR emotion_before LIKE ? OR emotion_after LIKE ?)"; args += [f"%{q}%"]*7
     if setup: sql+=" AND setup=?"; args.append(setup)
     if symbol: sql+=" AND symbol=?"; args.append(symbol)
+    if account_id: sql+=" AND account_id=?"; args.append(account_id)
+    if bookmarked: sql+=" AND bookmarked=1"
     sql+=" ORDER BY COALESCE(close_time,open_time,created_at) DESC"
     with conn() as c: return jsonify([rowdict(x) for x in c.execute(sql,args).fetchall()])
 @app.post("/api/trades")
 def save_trade():
     d=request.get_json(force=True)
-    fields=["ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","setup","session","tags","thesis","review","emotion_before","emotion_after","mistake","rating","source","market_condition","confidence","plan_followed","risk_percent","rr_planned","duration_minutes","news_context","entry_reason","exit_reason","trade_status","balance_before","balance_after","risk_amount","margin_used","emotion_during","entry_trigger","exit_type","mistake_category","execution_grade","confluence_score","mfe","mae"]
+    fields=["ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","setup","session","tags","thesis","review","emotion_before","emotion_after","mistake","rating","source","market_condition","confidence","plan_followed","risk_percent","rr_planned","duration_minutes","news_context","entry_reason","exit_reason","trade_status","balance_before","balance_after","risk_amount","margin_used","emotion_during","entry_trigger","exit_type","mistake_category","execution_grade","confluence_score","mfe","mae","account_id"]
+    if not d.get("account_id"):
+        with conn() as c:
+            account=c.execute("SELECT id FROM accounts ORDER BY is_default DESC,id LIMIT 1").fetchone()
+            if account: d["account_id"]=account[0]
     vals=[]
     for f in fields:
         v=d.get(f)
-        if f in ("volume","entry","exit","sl","tp","profit","commission","swap","rating","balance_before","balance_after","risk_amount","margin_used","confluence_score","mfe","mae"):
+        if f in ("volume","entry","exit","sl","tp","profit","commission","swap","rating","balance_before","balance_after","risk_amount","margin_used","confluence_score","mfe","mae","account_id"):
             try: v=float(v or 0)
             except: v=0
         vals.append(v)
@@ -95,16 +297,53 @@ def save_trade():
         except sqlite3.IntegrityError:
             return jsonify(ok=True,duplicate=True)
         trade_id=c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        record_event(c,trade_id,"created","Trade added to journal",{"source":d.get("source","manual")})
     return jsonify(ok=True,id=trade_id)
 @app.patch("/api/trades/<int:tid>")
 def update_trade(tid):
-    d=request.get_json(force=True); allowed=["setup","session","timeframe","tags","thesis","review","emotion_before","emotion_after","mistake","rating","screenshot","market_condition","confidence","plan_followed","risk_percent","rr_planned","duration_minutes","news_context","entry_reason","exit_reason","trade_status","balance_before","balance_after","risk_amount","margin_used","emotion_during","entry_trigger","exit_type","mistake_category","execution_grade","confluence_score","mfe","mae"]
+    d=request.get_json(force=True); allowed=["setup","session","timeframe","tags","thesis","review","emotion_before","emotion_after","mistake","rating","screenshot","market_condition","confidence","plan_followed","risk_percent","rr_planned","duration_minutes","news_context","entry_reason","exit_reason","trade_status","balance_before","balance_after","risk_amount","margin_used","emotion_during","entry_trigger","exit_type","mistake_category","execution_grade","confluence_score","mfe","mae","account_id","bookmarked"]
     sets=[]; vals=[]
     for k in allowed:
         if k in d: sets.append(k+"=?"); vals.append(d[k])
     if not sets: return jsonify(ok=False),400
     vals.append(tid)
-    with conn() as c: c.execute(f"UPDATE trades SET {','.join(sets)} WHERE id=?",vals)
+    with conn() as c:
+        before=c.execute("SELECT * FROM trades WHERE id=?",(tid,)).fetchone()
+        if not before: return jsonify(error="trade not found"),404
+        c.execute(f"UPDATE trades SET {','.join(sets)} WHERE id=?",vals)
+        changes={k:{"from":before[k],"to":d[k]} for k in allowed if k in d and str(before[k] or "")!=str(d[k] or "")}
+        if changes: record_event(c,tid,"review","Journal details updated",changes)
+    return jsonify(ok=True)
+
+@app.post("/api/trades/<int:tid>/trash")
+def trash_trade(tid):
+    with conn() as c:
+        row=c.execute("SELECT id FROM trades WHERE id=?",(tid,)).fetchone()
+        if not row: return jsonify(error="trade not found"),404
+        c.execute("UPDATE trades SET deleted_at=? WHERE id=?",(now_iso(),tid))
+        record_event(c,tid,"trash","Trade moved to trash")
+    return jsonify(ok=True)
+
+@app.post("/api/trades/<int:tid>/restore")
+def restore_trade(tid):
+    with conn() as c:
+        row=c.execute("SELECT id FROM trades WHERE id=?",(tid,)).fetchone()
+        if not row: return jsonify(error="trade not found"),404
+        c.execute("UPDATE trades SET deleted_at=NULL WHERE id=?",(tid,))
+        record_event(c,tid,"restore","Trade restored from trash")
+    return jsonify(ok=True)
+
+@app.delete("/api/trades/<int:tid>")
+def permanently_delete_trade(tid):
+    with conn() as c:
+        row=c.execute("SELECT id FROM trades WHERE id=? AND deleted_at IS NOT NULL",(tid,)).fetchone()
+        if not row: return jsonify(error="trashed trade not found"),404
+        filenames=[x[0] for x in c.execute("SELECT filename FROM trade_screenshots WHERE trade_id=?",(tid,)).fetchall()]
+        voice_files=[x[0] for x in c.execute("SELECT filename FROM voice_notes WHERE trade_id=?",(tid,)).fetchall()]
+        c.execute("DELETE FROM trades WHERE id=?",(tid,))
+    for filename in filenames+voice_files:
+        target=SHOTS/Path(filename).name
+        if target.is_file(): target.unlink(missing_ok=True)
     return jsonify(ok=True)
 @app.post("/api/mt5/deal")
 def mt5_deal():
@@ -130,26 +369,46 @@ def mt5_sync():
                     if not ticket or not symbol: skipped+=1; continue
                     exists=c.execute("SELECT id FROM trades WHERE ticket=?",(ticket,)).fetchone()
                     if not exists:
-                        fields=["ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","setup","session","source","trade_status"]
-                        vals=[ticket,d.get("position_id"),symbol,d.get("timeframe") or "",d.get("side"),d.get("volume") or 0,d.get("open_time"),d.get("close_time"),d.get("entry") or 0,d.get("exit") or 0,d.get("sl") or 0,d.get("tp") or 0,d.get("profit") or 0,d.get("commission") or 0,d.get("swap") or 0,"","", "MT5", "Closed"]
+                        fields=["ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","balance_before","balance_after","risk_amount","risk_percent","margin_used","rr_planned","duration_minutes","mfe","mae","setup","session","source","trade_status"]
+                        vals=[ticket,d.get("position_id"),symbol,d.get("timeframe") or "",d.get("side"),d.get("volume") or 0,d.get("open_time"),d.get("close_time"),d.get("entry") or 0,d.get("exit") or 0,d.get("sl") or 0,d.get("tp") or 0,d.get("profit") or 0,d.get("commission") or 0,d.get("swap") or 0,d.get("balance_before") or 0,d.get("balance_after") or 0,d.get("risk_amount") or 0,d.get("risk_percent") or 0,d.get("margin_used") or 0,d.get("rr_planned") or 0,d.get("duration_minutes") or 0,d.get("mfe") or 0,d.get("mae") or 0,"","", "MT5", "Closed"]
                         c.execute(f"INSERT INTO trades({','.join(fields)},created_at) VALUES({','.join(['?']*len(fields))},?)",vals+[datetime.now().isoformat(timespec="seconds")])
                         trade_id=c.execute("SELECT last_insert_rowid()").fetchone()[0]; imported+=1
+                        record_event(c,trade_id,"import","Imported automatically from MT5",{"position_id":d.get("position_id"),"symbol":symbol})
                     else:
                         trade_id=exists[0]
                         if (d.get("timeframe") or "").strip(): c.execute("UPDATE trades SET timeframe=? WHERE id=? AND COALESCE(timeframe, '')=''",(d.get("timeframe"),trade_id))
+                        automatic_fields=("balance_before","balance_after","risk_amount","risk_percent","margin_used","rr_planned","duration_minutes","mfe","mae")
+                        automatic_values=[]; automatic_sets=[]
+                        for field in automatic_fields:
+                            value=(d.get(field) or "").strip()
+                            if value:
+                                automatic_sets.append(f"{field}=?"); automatic_values.append(value)
+                        if automatic_sets:
+                            c.execute(f"UPDATE trades SET {','.join(automatic_sets)} WHERE id=?",automatic_values+[trade_id])
                     shot=(d.get("screenshot") or "").strip()
                     if shot:
                         for shot_name in [x.strip() for x in shot.split(";") if x.strip()]:
-                            src=folder/shot_name
+                            expected_prefix=f"position_{(d.get('position_id') or '').strip()}_"
+                            safe_shot=Path(shot_name).name
+                            # Never attach an arbitrary image merely because it is in the drop folder.
+                            if safe_shot!=shot_name or not expected_prefix or not safe_shot.startswith(expected_prefix):
+                                skipped+=1
+                                continue
+                            src=folder/safe_shot
                             if src.exists() and src.suffix.lower() in (".png",".jpg",".jpeg",".webp"):
                                 target=f"mt5_{trade_id}_{src.name}"
+                                if c.execute("SELECT 1 FROM deleted_screenshots WHERE filename=?",(target,)).fetchone():
+                                    skipped+=1
+                                    continue
                                 dest=SHOTS/target
                                 if not dest.exists(): shutil.copy2(src,dest)
                                 if not c.execute("SELECT 1 FROM trade_screenshots WHERE trade_id=? AND filename=?",(trade_id,target)).fetchone():
-                                    caption="Automatically captured from MT5 historical chart"
+                                    frame="H1" if "_H1_" in shot_name.upper() else "M5" if "_M5_" in shot_name.upper() else (d.get("timeframe") or "")
+                                    caption=f"MT5 verified chart context · {frame}".rstrip(" ·")
                                     if shot_name.endswith("_entry.png"): caption += " · Entry context"
                                     elif shot_name.endswith("_exit.png"): caption += " · Exit context"
                                     c.execute("INSERT INTO trade_screenshots(trade_id,filename,caption,created_at) VALUES(?,?,?,?)",(trade_id,target,caption,datetime.now().isoformat(timespec="seconds"))); attached+=1
+                                    record_event(c,trade_id,"screenshot",f"{frame or 'Chart'} screenshot imported",{"filename":target,"verified":True})
                                 c.execute("UPDATE trades SET screenshot=? WHERE id=? AND COALESCE(screenshot,'')=''",(target,trade_id))
     except Exception as e:
         return jsonify(ok=False,error=str(e)),500
@@ -169,7 +428,19 @@ def add_trade_note(tid):
         if not c.execute("SELECT id FROM trades WHERE id=?",(tid,)).fetchone(): return jsonify(error="trade not found"),404
         cur=c.execute("INSERT INTO trade_notes(trade_id,category,body,created_at) VALUES(?,?,?,?)",
           (tid,d.get("category","Note"),body,datetime.now().isoformat(timespec="seconds")))
+        record_event(c,tid,"note",f"{d.get('category','Note')} added",{"body":body[:300]})
         return jsonify(ok=True,id=cur.lastrowid)
+@app.get("/api/trades/<int:tid>/events")
+def get_trade_events(tid):
+    with conn() as c:
+        rows=c.execute("SELECT * FROM trade_events WHERE trade_id=? ORDER BY id DESC",(tid,)).fetchall()
+    result=[]
+    for row in rows:
+        item=rowdict(row)
+        try: item["details"]=json.loads(item.get("details") or "{}")
+        except json.JSONDecodeError: item["details"]={}
+        result.append(item)
+    return jsonify(result)
 @app.get("/api/trades/<int:tid>/screenshots")
 def get_trade_screenshots(tid):
     with conn() as c:
@@ -190,6 +461,7 @@ def upload(tid):
             f.save(SHOTS/name)
             c.execute("INSERT INTO trade_screenshots(trade_id,filename,caption,created_at) VALUES(?,?,?,?)",
               (tid,name,"",datetime.now().isoformat(timespec="seconds")))
+            record_event(c,tid,"screenshot","Screenshot added",{"filename":name})
             saved.append(name)
         if saved:
             c.execute("UPDATE trades SET screenshot=? WHERE id=?",(saved[0],tid))
@@ -206,29 +478,620 @@ def delete_screenshot(sid):
         row=c.execute("SELECT id,trade_id,filename FROM trade_screenshots WHERE id=?",(sid,)).fetchone()
         if not row: return jsonify(ok=False,error="screenshot not found"),404
         c.execute("DELETE FROM trade_screenshots WHERE id=?",(sid,))
+        c.execute("INSERT OR REPLACE INTO deleted_screenshots(filename,deleted_at) VALUES(?,?)",(row["filename"],datetime.now().isoformat(timespec="seconds")))
         c.execute("UPDATE trades SET screenshot=CASE WHEN screenshot=? THEN '' ELSE screenshot END WHERE id=?",(row["filename"],row["trade_id"]))
+        record_event(c,row["trade_id"],"screenshot","Screenshot removed",{"filename":row["filename"]})
     target=SHOTS/secure_filename(Path(row["filename"]).name)
     try:
         if target.is_file(): target.unlink()
     except OSError:
         return jsonify(ok=False,error="database entry deleted but file could not be removed"),500
     return jsonify(ok=True)
+
+class TableCollector(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.tables=[]; self.table=None; self.row=None; self.cell=None
+    def handle_starttag(self,tag,attrs):
+        tag=tag.lower()
+        if tag=="table": self.table=[]
+        elif tag=="tr" and self.table is not None: self.row=[]
+        elif tag in ("td","th") and self.row is not None: self.cell=[]
+    def handle_data(self,data):
+        if self.cell is not None: self.cell.append(data)
+    def handle_endtag(self,tag):
+        tag=tag.lower()
+        if tag in ("td","th") and self.cell is not None:
+            self.row.append(" ".join("".join(self.cell).split())); self.cell=None
+        elif tag=="tr" and self.row is not None:
+            if any(self.row): self.table.append(self.row)
+            self.row=None
+        elif tag=="table" and self.table is not None:
+            if self.table: self.tables.append(self.table)
+            self.table=None
+
+HEADER_ALIASES={
+ "ticket":["ticket","deal","trade","trade id","deal id","شماره معامله"],
+ "position_id":["position","position id","positionid","شناسه پوزیشن"],
+ "symbol":["symbol","instrument","market","نماد"], "side":["side","type","direction","buy/sell","نوع"],
+ "volume":["volume","size","lots","lot","quantity","حجم"], "open_time":["open time","entry time","time open","زمان باز شدن"],
+ "close_time":["close time","exit time","time close","زمان بسته شدن","time"], "entry":["open price","entry price","price open","ورود"],
+ "exit":["close price","exit price","price close","price","خروج"], "sl":["s/l","sl","stop loss"], "tp":["t/p","tp","take profit"],
+ "profit":["profit","p/l","net pnl","net p/l","result","سود"], "commission":["commission","commissions","کمیسیون"],
+ "swap":["swap","سوآپ"], "account_name":["account","account name"], "broker":["broker","company"]
+}
+
+def normalized_header(value): return re.sub(r"\s+"," ",str(value or "").strip().lower().replace("_"," "))
+
+def map_row(row):
+    normalized={normalized_header(k):v for k,v in row.items() if k is not None}
+    result={}
+    for field,aliases in HEADER_ALIASES.items():
+        for alias in aliases:
+            if alias in normalized and str(normalized[alias]).strip(): result[field]=normalized[alias]; break
+    return result
+
+def rows_from_grid(grid):
+    if len(grid)<2: return []
+    # Find the most likely header instead of assuming reports start on row one.
+    best=-1; score=-1
+    known={a for aliases in HEADER_ALIASES.values() for a in aliases}
+    for i,row in enumerate(grid[:40]):
+        current=sum(normalized_header(x) in known for x in row)
+        if current>score: best=i; score=current
+    if score<2: return []
+    headers=grid[best]
+    return [{headers[i]:value for i,value in enumerate(row[:len(headers)])} for row in grid[best+1:] if any(str(x).strip() for x in row)]
+
+def parse_pdf_rows(raw):
+    if PdfReader is None: raise RuntimeError("PDF parser is not installed")
+    reader=PdfReader(io.BytesIO(raw)); text="\n".join((p.extract_text() or "") for p in reader.pages)
+    rows=[]
+    # PDF layouts differ by broker. This conservative parser accepts only lines with
+    # an unambiguous timestamp, side, symbol, volume and monetary result.
+    pattern=re.compile(r"(?P<time>\d{4}[./-]\d{2}[./-]\d{2}\s+\d{2}:\d{2}(?::\d{2})?).*?\b(?P<side>buy|sell)\b.*?\b(?P<symbol>[A-Z][A-Z0-9._-]{2,14})\b.*?(?P<volume>\d+(?:[.,]\d+)?)\s+.*?(?P<profit>[+-]?\d+(?:[.,]\d+)?)\s*$",re.I)
+    for line in text.splitlines():
+        match=pattern.search(" ".join(line.split()))
+        if match: rows.append({"close time":match["time"],"type":match["side"],"symbol":match["symbol"],"volume":match["volume"],"profit":match["profit"]})
+    warnings=[]
+    if not rows: warnings.append("This PDF contains summary charts but no reliable position rows. Use the MT5 HTML/XLSX report for exact trades.")
+    return rows,warnings,{"pages":len(reader.pages),"text_length":len(text)}
+
+def parse_import_file(filename,raw):
+    ext=Path(filename).suffix.lower(); warnings=[]; metadata={"format":ext.lstrip(".")}
+    if ext in (".csv",".txt"):
+        text=None
+        for encoding in ("utf-8-sig","utf-16","cp1256","cp1252"):
+            try: text=raw.decode(encoding); break
+            except UnicodeDecodeError: pass
+        if text is None: raise ValueError("Unsupported text encoding")
+        sample=text[:4096]
+        try: dialect=csv.Sniffer().sniff(sample,delimiters=",;\t|")
+        except csv.Error: dialect=csv.excel
+        rows=list(csv.DictReader(io.StringIO(text),dialect=dialect))
+    elif ext==".xlsx":
+        if load_workbook is None: raise RuntimeError("XLSX parser is not installed")
+        book=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+        rows=[]
+        for sheet in book.worksheets:
+            grid=[["" if v is None else str(v) for v in row] for row in sheet.iter_rows(values_only=True)]
+            candidate=rows_from_grid(grid)
+            if len(candidate)>len(rows): rows=candidate; metadata["sheet"]=sheet.title
+    elif ext in (".htm",".html"):
+        parser=TableCollector(); parser.feed(raw.decode("utf-8",errors="replace"))
+        candidates=[rows_from_grid(table) for table in parser.tables]
+        rows=max(candidates,key=len,default=[])
+    elif ext==".pdf":
+        return parse_pdf_rows(raw)
+    else: raise ValueError("Supported files: CSV, XLSX, HTML, TXT and PDF")
+    if not rows: warnings.append("No recognizable trade table was found in this file.")
+    return rows,warnings,metadata
+
+def normalized_import_trade(row,index,file_hash):
+    d=map_row(row)
+    symbol=clean_symbol(d.get("symbol")); side=str(d.get("side") or "").upper()
+    side="BUY" if "BUY" in side else "SELL" if "SELL" in side else ""
+    if not symbol or not side: return None,"Missing symbol or BUY/SELL direction"
+    open_time=normalize_time(d.get("open_time")); close_time=normalize_time(d.get("close_time"))
+    ticket=str(d.get("ticket") or d.get("position_id") or "").strip()
+    if not ticket: ticket=f"file-{file_hash[:12]}-{index+1}"
+    confidence=1.0
+    if not d.get("ticket") and not d.get("position_id"): confidence-=.2
+    if not open_time or not close_time: confidence-=.2
+    if not d.get("entry") or not d.get("exit"): confidence-=.15
+    return {
+      "ticket":ticket,"position_id":str(d.get("position_id") or ""),"symbol":symbol,"side":side,
+      "volume":to_float(d.get("volume")),"open_time":open_time,"close_time":close_time,
+      "entry":to_float(d.get("entry")),"exit":to_float(d.get("exit")),"sl":to_float(d.get("sl")),"tp":to_float(d.get("tp")),
+      "profit":to_float(d.get("profit")),"commission":to_float(d.get("commission")),"swap":to_float(d.get("swap")),
+      "source":"File import","trade_status":"Closed","import_confidence":max(0,confidence),
+      "account_name":str(d.get("account_name") or ""),"broker":str(d.get("broker") or "")
+    },None
+
+@app.post("/api/imports/preview")
+def preview_import():
+    upload=request.files.get("file")
+    if not upload or not upload.filename: return jsonify(error="file required"),400
+    raw=upload.read(); digest=hashlib.sha256(raw).hexdigest()
+    try: rows,warnings,metadata=parse_import_file(upload.filename,raw)
+    except (ValueError,RuntimeError) as exc: return jsonify(error=str(exc)),400
+    trades=[]; rejected=[]
+    for index,row in enumerate(rows):
+        trade,error=normalized_import_trade(row,index,digest)
+        if trade: trades.append(trade)
+        else: rejected.append({"row":index+1,"reason":error})
+    with conn() as c:
+        duplicate_tickets={t["ticket"] for t in trades if c.execute("SELECT 1 FROM trades WHERE ticket=?",(t["ticket"],)).fetchone()}
+        already=c.execute("SELECT id,status FROM import_batches WHERE file_hash=?",(digest,)).fetchone()
+    return jsonify(ok=True,filename=secure_filename(upload.filename),file_hash=digest,metadata=metadata,
+      detected=len(trades),duplicates=len(duplicate_tickets),rejected=len(rejected),warnings=warnings,
+      already_imported=rowdict(already) if already else None,preview=trades[:50],rejections=rejected[:20])
+
+@app.post("/api/imports")
+def commit_import():
+    upload=request.files.get("file")
+    if not upload or not upload.filename: return jsonify(error="file required"),400
+    raw=upload.read(); digest=hashlib.sha256(raw).hexdigest(); safe=secure_filename(upload.filename)
+    try: rows,warnings,metadata=parse_import_file(upload.filename,raw)
+    except (ValueError,RuntimeError) as exc: return jsonify(error=str(exc)),400
+    trades=[]; rejected=0
+    for index,row in enumerate(rows):
+        trade,error=normalized_import_trade(row,index,digest)
+        if trade: trades.append(trade)
+        else: rejected+=1
+    imported=duplicates=0
+    with conn() as c:
+        existing=c.execute("SELECT id,status FROM import_batches WHERE file_hash=?",(digest,)).fetchone()
+        if existing: return jsonify(error="This exact file is already present in import history",batch_id=existing[0],status=existing[1]),409
+        cur=c.execute("INSERT INTO import_batches(filename,file_hash,source_type,status,rejected_count,warnings,created_at) VALUES(?,?,?,?,?,?,?)",
+          (safe,digest,metadata.get("format"),"processing",rejected,json.dumps(warnings),now_iso()))
+        batch_id=cur.lastrowid
+        fields=["ticket","position_id","symbol","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","source","trade_status","import_confidence","account_name","broker"]
+        for trade in trades:
+            if c.execute("SELECT 1 FROM trades WHERE ticket=?",(trade["ticket"],)).fetchone(): duplicates+=1; continue
+            values=[trade.get(field) for field in fields]
+            c.execute(f"INSERT INTO trades({','.join(fields)},import_batch_id,created_at) VALUES({','.join(['?']*len(fields))},?,?)",values+[batch_id,now_iso()])
+            tid=c.execute("SELECT last_insert_rowid()").fetchone()[0]
+            record_event(c,tid,"import",f"Imported from {safe}",{"batch_id":batch_id,"confidence":trade["import_confidence"]})
+            imported+=1
+        status="completed" if imported or duplicates else "needs_review"
+        c.execute("UPDATE import_batches SET status=?,imported_count=?,duplicate_count=? WHERE id=?",(status,imported,duplicates,batch_id))
+    (IMPORTS/f"{batch_id}_{safe}").write_bytes(raw)
+    return jsonify(ok=True,batch_id=batch_id,imported=imported,duplicates=duplicates,rejected=rejected,warnings=warnings)
+
+@app.get("/api/imports")
+def import_history():
+    with conn() as c: rows=c.execute("SELECT * FROM import_batches ORDER BY id DESC").fetchall()
+    result=[]
+    for row in rows:
+        item=rowdict(row)
+        try: item["warnings"]=json.loads(item.get("warnings") or "[]")
+        except json.JSONDecodeError: item["warnings"]=[]
+        result.append(item)
+    return jsonify(result)
+
+@app.delete("/api/imports/<int:batch_id>")
+def undo_import(batch_id):
+    with conn() as c:
+        batch=c.execute("SELECT * FROM import_batches WHERE id=?",(batch_id,)).fetchone()
+        if not batch: return jsonify(error="import not found"),404
+        count=c.execute("SELECT COUNT(*) FROM trades WHERE import_batch_id=?",(batch_id,)).fetchone()[0]
+        c.execute("DELETE FROM trades WHERE import_batch_id=?",(batch_id,))
+        c.execute("UPDATE import_batches SET status='undone',undone_at=? WHERE id=?",(now_iso(),batch_id))
+    return jsonify(ok=True,removed=count)
 @app.get("/api/summary")
 def summary():
-    with conn() as c: rows=c.execute("SELECT profit+commission+swap net FROM trades").fetchall()
+    account_id=request.args.get("account_id","").strip()
+    sql="SELECT *,profit+commission+swap net FROM trades WHERE deleted_at IS NULL"; args=[]
+    if account_id: sql+=" AND account_id=?"; args.append(account_id)
+    sql+=" ORDER BY COALESCE(close_time,open_time,created_at)"
+    with conn() as c: rows=c.execute(sql,args).fetchall()
     vals=[float(r["net"] or 0) for r in rows]; wins=[x for x in vals if x>0]; losses=[x for x in vals if x<0]
     gp=sum(wins); gl=abs(sum(losses)); net=sum(vals)
+    equity=peak=drawdown=max_drawdown=0
+    for value in vals:
+        equity+=value; peak=max(peak,equity); drawdown=peak-equity; max_drawdown=max(max_drawdown,drawdown)
+    r_values=[float(r["net"] or 0)/float(r["risk_amount"] or 1) for r in rows if float(r["risk_amount"] or 0)>0]
+    planned=[r for r in rows if str(r["plan_followed"] or "").lower()=="yes"]
     return jsonify(count=len(vals),net=round(net,2),winrate=round(100*len(wins)/len(vals),1) if vals else 0,
       pf=round(gp/gl,2) if gl else (round(gp,2) if gp else 0),expectancy=round(net/len(vals),2) if vals else 0,
       avg_win=round(gp/len(wins),2) if wins else 0,avg_loss=round(gl/len(losses),2) if losses else 0,
-      wins=len(wins),losses=len(losses))
+      wins=len(wins),losses=len(losses),max_drawdown=round(max_drawdown,2),
+      average_r=round(sum(r_values)/len(r_values),2) if r_values else 0,
+      plan_adherence=round(len(planned)*100/len(rows),1) if rows else 0)
 @app.get("/api/analytics")
 def analytics():
+    account_id=request.args.get("account_id","").strip()
+    where="WHERE deleted_at IS NULL"+(" AND account_id=?" if account_id else "")
+    args=[account_id] if account_id else []
     with conn() as c:
-        setups=c.execute("SELECT COALESCE(NULLIF(setup,''),'Unclassified') name,COUNT(*) n,SUM(profit+commission+swap) pnl,AVG(CASE WHEN profit+commission+swap>0 THEN 1.0 ELSE 0.0 END)*100 wr FROM trades GROUP BY name ORDER BY pnl DESC").fetchall()
-        symbols=c.execute("SELECT symbol name,COUNT(*) n,SUM(profit+commission+swap) pnl FROM trades GROUP BY symbol ORDER BY pnl DESC").fetchall()
-        days=c.execute("SELECT substr(close_time,1,10) day,COUNT(*) n,SUM(profit+commission+swap) pnl FROM trades WHERE close_time IS NOT NULL GROUP BY day ORDER BY day").fetchall()
-    return jsonify(setups=[rowdict(x) for x in setups],symbols=[rowdict(x) for x in symbols],days=[rowdict(x) for x in days])
+        setups=c.execute(f"SELECT COALESCE(NULLIF(setup,''),'Unclassified') name,COUNT(*) n,SUM(profit+commission+swap) pnl,AVG(CASE WHEN profit+commission+swap>0 THEN 1.0 ELSE 0.0 END)*100 wr FROM trades {where} GROUP BY name ORDER BY pnl DESC",args).fetchall()
+        symbols=c.execute(f"SELECT symbol name,COUNT(*) n,SUM(profit+commission+swap) pnl FROM trades {where} GROUP BY symbol ORDER BY pnl DESC",args).fetchall()
+        days=c.execute(f"SELECT substr(close_time,1,10) day,COUNT(*) n,SUM(profit+commission+swap) pnl FROM trades {where} AND close_time IS NOT NULL GROUP BY day ORDER BY day",args).fetchall()
+        sessions=c.execute(f"SELECT COALESCE(NULLIF(session,''),'Unclassified') name,COUNT(*) n,SUM(profit+commission+swap) pnl,AVG(CASE WHEN profit+commission+swap>0 THEN 1.0 ELSE 0.0 END)*100 wr FROM trades {where} GROUP BY name ORDER BY pnl DESC",args).fetchall()
+        emotions=c.execute(f"SELECT COALESCE(NULLIF(emotion_before,''),'Unlogged') name,COUNT(*) n,SUM(profit+commission+swap) pnl FROM trades {where} GROUP BY name ORDER BY n DESC",args).fetchall()
+        mistakes=c.execute(f"SELECT COALESCE(NULLIF(mistake_category,''),'No mistake logged') name,COUNT(*) n,SUM(profit+commission+swap) pnl FROM trades {where} GROUP BY name ORDER BY pnl",args).fetchall()
+        rows=c.execute(f"SELECT *,(profit+commission+swap) net FROM trades {where} ORDER BY COALESCE(close_time,open_time,created_at)",args).fetchall()
+    nets=[float(r["net"] or 0) for r in rows]
+    mean=sum(nets)/len(nets) if nets else 0
+    variance=sum((x-mean)**2 for x in nets)/(len(nets)-1) if len(nets)>1 else 0
+    std=math.sqrt(variance)
+    sqn=math.sqrt(len(nets))*mean/std if std else 0
+    returns=[float(r["net"] or 0)/float(r["balance_before"] or 1) for r in rows if float(r["balance_before"] or 0)>0]
+    ret_mean=sum(returns)/len(returns) if returns else 0
+    ret_std=math.sqrt(sum((x-ret_mean)**2 for x in returns)/(len(returns)-1)) if len(returns)>1 else 0
+    downside=[x for x in returns if x<0]
+    downside_std=math.sqrt(sum(x*x for x in downside)/len(downside)) if downside else 0
+    sharpe=ret_mean/ret_std*math.sqrt(len(returns)) if ret_std else 0
+    sortino=ret_mean/downside_std*math.sqrt(len(returns)) if downside_std else 0
+    insights=[]
+    for index,row in enumerate(rows):
+        net=float(row["net"] or 0); volume=float(row["volume"] or 0)
+        if index and float(rows[index-1]["net"] or 0)<0 and volume>float(rows[index-1]["volume"] or 0)*1.5:
+            insights.append({"type":"risk_drift","severity":"high","trade_id":row["id"],"title":"Position size increased after a loss"})
+        if index and float(rows[index-1]["net"] or 0)<0:
+            try:
+                gap=(datetime.fromisoformat(str(row["open_time"]).replace("Z","+00:00"))-datetime.fromisoformat(str(rows[index-1]["close_time"]).replace("Z","+00:00"))).total_seconds()/60
+                if 0<=gap<=15: insights.append({"type":"rapid_reentry","severity":"medium","trade_id":row["id"],"title":"Rapid re-entry within 15 minutes of a loss"})
+            except (ValueError,TypeError): pass
+    if len(rows)<20: insights.append({"type":"sample","severity":"info","title":"Fewer than 20 trades: treat statistical conclusions as preliminary"})
+    return jsonify(setups=[rowdict(x) for x in setups],symbols=[rowdict(x) for x in symbols],days=[rowdict(x) for x in days],
+      sessions=[rowdict(x) for x in sessions],emotions=[rowdict(x) for x in emotions],mistakes=[rowdict(x) for x in mistakes],
+      ratios={"sqn":round(sqn,2),"sharpe":round(sharpe,2),"sortino":round(sortino,2)},insights=insights[:30])
+
+def _trade_time(row):
+    value=row["close_time"] or row["open_time"] or row["created_at"]
+    try: return datetime.fromisoformat(str(value).replace("Z","+00:00"))
+    except (TypeError,ValueError): return None
+
+def _group_metrics(rows,field,transform=None):
+    groups={}
+    for row in rows:
+        raw=row[field] if field in row.keys() else None
+        name=transform(row) if transform else (str(raw or "Unclassified").strip() or "Unclassified")
+        item=groups.setdefault(name,{"name":name,"n":0,"pnl":0.0,"wins":0,"losses":0,"gross_profit":0.0,"gross_loss":0.0})
+        net=float(row["net"] or 0); item["n"]+=1; item["pnl"]+=net
+        if net>0: item["wins"]+=1; item["gross_profit"]+=net
+        elif net<0: item["losses"]+=1; item["gross_loss"]+=abs(net)
+    result=[]
+    for item in groups.values():
+        item["pnl"]=round(item["pnl"],2)
+        item["wr"]=round(item["wins"]*100/item["n"],1) if item["n"] else 0
+        item["pf"]=round(item["gross_profit"]/item["gross_loss"],2) if item["gross_loss"] else round(item["gross_profit"],2)
+        item["expectancy"]=round(item["pnl"]/item["n"],2) if item["n"] else 0
+        result.append(item)
+    return sorted(result,key=lambda x:(x["pnl"],x["n"]),reverse=True)
+
+@app.get("/api/analytics/advanced")
+def advanced_analytics():
+    account_id=request.args.get("account_id","").strip()
+    sql="SELECT *,(profit+commission+swap) net FROM trades WHERE deleted_at IS NULL"; args=[]
+    if account_id: sql+=" AND account_id=?"; args.append(account_id)
+    sql+=" ORDER BY COALESCE(close_time,open_time,created_at)"
+    with conn() as c: rows=c.execute(sql,args).fetchall()
+    nets=[float(r["net"] or 0) for r in rows]
+    equity=peak=0.0; max_dd=0.0; dd_start=None; longest_recovery=0; curve=[]; drawdowns=[]
+    for index,(row,net) in enumerate(zip(rows,nets)):
+        equity+=net
+        if equity>=peak:
+            if dd_start is not None:
+                longest_recovery=max(longest_recovery,index-dd_start)
+                drawdowns.append({"start":dd_start,"end":index,"depth":round(max_dd,2)})
+                dd_start=None
+            peak=equity
+        else:
+            if dd_start is None: dd_start=index
+            max_dd=max(max_dd,peak-equity)
+        curve.append({"index":index+1,"value":round(equity,2),"drawdown":round(peak-equity,2),"date":(_trade_time(row).date().isoformat() if _trade_time(row) else "")})
+    wins=[x for x in nets if x>0]; losses=[x for x in nets if x<0]
+    gross_profit=sum(wins); gross_loss=abs(sum(losses)); net=sum(nets)
+    risk_values=[float(r["risk_percent"] or 0) for r in rows if float(r["risk_percent"] or 0)>0]
+    r_values=[float(r["net"] or 0)/float(r["risk_amount"] or 1) for r in rows if float(r["risk_amount"] or 0)>0]
+    mfe_values=[float(r["mfe"] or 0) for r in rows if float(r["mfe"] or 0)>0]
+    mae_values=[float(r["mae"] or 0) for r in rows if float(r["mae"] or 0)>0]
+    capture=[max(-3,min(3,float(r["net"] or 0)/float(r["mfe"]))) for r in rows if float(r["mfe"] or 0)>0]
+    plan=[r for r in rows if str(r["plan_followed"] or "").lower()=="yes"]
+    manual_exits=[r for r in rows if str(r["exit_type"] or "").lower() in ("manual","early","premature")]
+    mistake_rows=[r for r in rows if str(r["mistake_category"] or "").strip() and str(r["mistake_category"]).lower() not in ("none","no mistake")]
+    grade_map={"A+":100,"A":92,"B":78,"C":62,"D":40}
+    grades=[grade_map.get(str(r["execution_grade"] or "").upper(),0) for r in rows if str(r["execution_grade"] or "").strip()]
+    rr_eff=[float(r["net"] or 0)/float(r["risk_amount"] or 1) / float(r["rr_planned"] or 1) for r in rows if float(r["risk_amount"] or 0)>0 and float(r["rr_planned"] or 0)>0]
+    top_positive=sorted((x for x in _group_metrics(rows,"symbol") if x["pnl"]>0),key=lambda x:x["pnl"],reverse=True)
+    profit_sources=sum(x["pnl"] for x in top_positive)
+    pareto_share=round(sum(x["pnl"] for x in top_positive[:max(1,math.ceil(len(top_positive)*.2))])*100/profit_sources,1) if profit_sources else 0
+    ordered=sorted(nets)
+    cut=max(1,math.ceil(len(ordered)*.1)) if ordered else 0
+    without_worst=round(sum(ordered[cut:]),2) if ordered else 0
+    without_mistakes=round(sum(float(r["net"] or 0) for r in rows if r not in mistake_rows),2)
+    avg_risk=sum(risk_values)/len(risk_values) if risk_values else 0
+    expectancy=net/len(nets) if nets else 0
+    loss_rate=len(losses)/len(nets) if nets else 0
+    loss_streak=0; current=0
+    for value in nets:
+        current=current+1 if value<0 else 0; loss_streak=max(loss_streak,current)
+    survival=max(0,min(100,100-(avg_risk*loss_streak*3)-(35 if expectancy<0 else 0)-(loss_rate*10))) if rows else 0
+    return jsonify(
+      overview={"trades":len(rows),"net":round(net,2),"gross_profit":round(gross_profit,2),"gross_loss":round(gross_loss,2),
+        "win_rate":round(len(wins)*100/len(rows),1) if rows else 0,"profit_factor":round(gross_profit/gross_loss,2) if gross_loss else round(gross_profit,2),
+        "expectancy":round(expectancy,2),"average_r":round(sum(r_values)/len(r_values),2) if r_values else 0},
+      equity={"curve":curve,"max_drawdown":round(max_dd,2),"current_drawdown":round((peak-equity),2),"longest_recovery_trades":longest_recovery,
+        "recovery_factor":round(net/max_dd,2) if max_dd else 0},
+      execution={"score":round(sum(grades)/len(grades),1) if grades else 0,"plan_adherence":round(len(plan)*100/len(rows),1) if rows else 0,
+        "rr_efficiency":round(sum(rr_eff)*100/len(rr_eff),1) if rr_eff else 0,"mfe_capture":round(sum(capture)*100/len(capture),1) if capture else 0,
+        "avg_mfe":round(sum(mfe_values)/len(mfe_values),2) if mfe_values else 0,"avg_mae":round(sum(mae_values)/len(mae_values),2) if mae_values else 0,
+        "premature_exits":len(manual_exits)},
+      risk={"average_risk_percent":round(avg_risk,2),"survival_score":round(survival,1),"max_loss_streak":loss_streak,
+        "trades_to_20pct_drawdown":round(20/avg_risk) if avg_risk else 0,"costs":round(sum(abs(float(r["commission"] or 0))+abs(float(r["swap"] or 0)) for r in rows),2),
+        "cost_impact":round(sum(abs(float(r["commission"] or 0))+abs(float(r["swap"] or 0)) for r in rows)*100/gross_profit,1) if gross_profit else 0},
+      psychology={"mistake_count":len(mistake_rows),"mistake_cost":round(sum(float(r["net"] or 0) for r in mistake_rows),2),
+        "shaky_hands_index":round(len(manual_exits)*100/len(rows),1) if rows else 0,"emotions":_group_metrics(rows,"emotion_before"),"mistakes":_group_metrics(rows,"mistake_category")},
+      rankings={"setups":_group_metrics(rows,"setup"),"symbols":_group_metrics(rows,"symbol"),"sessions":_group_metrics(rows,"session"),
+        "timeframes":_group_metrics(rows,"timeframe"),"directions":_group_metrics(rows,"side"),
+        "weekdays":_group_metrics(rows,"close_time",lambda r: _trade_time(r).strftime("%A") if _trade_time(r) else "Unknown"),
+        "hours":_group_metrics(rows,"close_time",lambda r: f"{_trade_time(r).hour:02d}:00" if _trade_time(r) else "Unknown")},
+      insights={"pareto_profit_share":pareto_share,"without_worst_10_percent":without_worst,"without_mistakes":without_mistakes,
+        "best_combo":((_group_metrics(rows,"setup") or [{"name":"—"}])[0]["name"]),"sample_reliable":len(rows)>=30})
+
+@app.route("/api/accounts",methods=["GET","POST"])
+def accounts():
+    with conn() as c:
+        if request.method=="POST":
+            d=request.get_json(force=True); name=(d.get("name") or "").strip()
+            if not name: return jsonify(error="account name required"),400
+            try:
+                cur=c.execute("INSERT INTO accounts(name,broker,currency,initial_balance,color,is_default,created_at) VALUES(?,?,?,?,?,?,?)",
+                  (name,d.get("broker",""),d.get("currency","USD"),to_float(d.get("initial_balance")),d.get("color","#35d6a3"),int(bool(d.get("is_default"))),now_iso()))
+            except sqlite3.IntegrityError: return jsonify(error="account name already exists"),409
+            if d.get("is_default"): c.execute("UPDATE accounts SET is_default=CASE WHEN id=? THEN 1 ELSE 0 END",(cur.lastrowid,))
+            return jsonify(ok=True,id=cur.lastrowid)
+        rows=c.execute("""SELECT a.*,COUNT(t.id) trade_count,COALESCE(SUM(t.profit+t.commission+t.swap),0) pnl
+          FROM accounts a LEFT JOIN trades t ON t.account_id=a.id AND t.deleted_at IS NULL GROUP BY a.id ORDER BY a.is_default DESC,a.id""").fetchall()
+    return jsonify([rowdict(x) for x in rows])
+
+@app.patch("/api/accounts/<int:account_id>")
+def update_account(account_id):
+    d=request.get_json(force=True); allowed=("name","broker","currency","initial_balance","color","is_default")
+    sets=[]; values=[]
+    for key in allowed:
+        if key in d: sets.append(f"{key}=?"); values.append(int(bool(d[key])) if key=="is_default" else d[key])
+    if not sets: return jsonify(error="nothing to update"),400
+    with conn() as c:
+        if d.get("is_default"): c.execute("UPDATE accounts SET is_default=0")
+        c.execute(f"UPDATE accounts SET {','.join(sets)} WHERE id=?",values+[account_id])
+    return jsonify(ok=True)
+
+@app.get("/api/account-comparison")
+def account_comparison():
+    with conn() as c:
+        rows=c.execute("""SELECT a.id,a.name,a.currency,a.initial_balance,COUNT(t.id) trades,
+          COALESCE(SUM(t.profit+t.commission+t.swap),0) net,
+          COALESCE(AVG(CASE WHEN t.profit+t.commission+t.swap>0 THEN 1.0 ELSE 0 END)*100,0) win_rate,
+          COALESCE(AVG(t.risk_percent),0) average_risk
+          FROM accounts a LEFT JOIN trades t ON t.account_id=a.id AND t.deleted_at IS NULL GROUP BY a.id ORDER BY net DESC""").fetchall()
+    return jsonify([rowdict(x) for x in rows])
+
+@app.route("/api/no-trade-days",methods=["GET","POST"])
+def no_trade_days():
+    if request.method=="POST":
+        d=request.get_json(force=True); day=d.get("day") or date.today().isoformat()
+        with conn() as c: c.execute("INSERT INTO no_trade_days(day,reason,lesson,created_at) VALUES(?,?,?,?) ON CONFLICT(day) DO UPDATE SET reason=excluded.reason,lesson=excluded.lesson",(day,d.get("reason",""),d.get("lesson",""),now_iso()))
+        return jsonify(ok=True)
+    with conn() as c: return jsonify([rowdict(x) for x in c.execute("SELECT * FROM no_trade_days ORDER BY day DESC")])
+
+@app.delete("/api/no-trade-days/<day>")
+def delete_no_trade_day(day):
+    with conn() as c: c.execute("DELETE FROM no_trade_days WHERE day=?",(day,))
+    return jsonify(ok=True)
+
+@app.route("/api/notes",methods=["GET","POST"])
+def professional_notes():
+    with conn() as c:
+        if request.method=="POST":
+            d=request.get_json(force=True); title=(d.get("title") or "Untitled note").strip(); body=(d.get("body") or "").strip()
+            cur=c.execute("INSERT INTO notes(title,body,category,pinned,created_at,updated_at) VALUES(?,?,?,?,?,?)",(title,body,d.get("category","General"),int(bool(d.get("pinned"))),now_iso(),now_iso()))
+            return jsonify(ok=True,id=cur.lastrowid)
+        rows=c.execute("SELECT * FROM notes ORDER BY pinned DESC,COALESCE(NULLIF(updated_at,''),created_at) DESC").fetchall()
+    return jsonify([rowdict(x) for x in rows])
+
+@app.patch("/api/notes/<int:note_id>")
+def update_professional_note(note_id):
+    d=request.get_json(force=True); allowed=("title","body","category","pinned"); sets=[]; values=[]
+    for key in allowed:
+        if key in d: sets.append(f"{key}=?"); values.append(int(bool(d[key])) if key=="pinned" else d[key])
+    sets.append("updated_at=?"); values.extend([now_iso(),note_id])
+    with conn() as c: c.execute(f"UPDATE notes SET {','.join(sets)} WHERE id=?",values)
+    return jsonify(ok=True)
+
+@app.delete("/api/notes/<int:note_id>")
+def delete_professional_note(note_id):
+    with conn() as c: c.execute("DELETE FROM notes WHERE id=?",(note_id,))
+    return jsonify(ok=True)
+
+@app.post("/api/voice")
+def upload_voice():
+    upload=request.files.get("file")
+    if not upload or not upload.filename: return jsonify(error="audio file required"),400
+    mime=(upload.mimetype or "audio/webm").lower()
+    if not mime.startswith("audio/"): return jsonify(error="audio files only"),400
+    ext={"audio/webm":".webm","audio/ogg":".ogg","audio/mpeg":".mp3","audio/mp4":".m4a","audio/wav":".wav"}.get(mime,Path(upload.filename).suffix.lower() or ".webm")
+    if ext not in (".webm",".ogg",".mp3",".m4a",".wav"): return jsonify(error="unsupported audio format"),400
+    filename=f"voice_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}{ext}"
+    upload.save(VOICE/filename)
+    trade_id=request.form.get("trade_id") or None
+    with conn() as c:
+        cur=c.execute("INSERT INTO voice_notes(trade_id,title,filename,mime,duration,created_at) VALUES(?,?,?,?,?,?)",(trade_id,request.form.get("title","Voice note"),filename,mime,to_float(request.form.get("duration")),now_iso()))
+        if trade_id: record_event(c,int(trade_id),"voice","Voice note added",{"filename":filename})
+    return jsonify(ok=True,id=cur.lastrowid,filename=filename)
+
+@app.get("/api/voice")
+def list_voice():
+    trade_id=request.args.get("trade_id","").strip(); sql="SELECT * FROM voice_notes"; args=[]
+    if trade_id: sql+=" WHERE trade_id=?"; args.append(trade_id)
+    sql+=" ORDER BY id DESC"
+    with conn() as c: return jsonify([rowdict(x) for x in c.execute(sql,args).fetchall()])
+
+@app.get("/voice/<path:name>")
+def voice_file(name): return send_from_directory(VOICE,Path(name).name,as_attachment=False)
+
+@app.delete("/api/voice/<int:voice_id>")
+def delete_voice(voice_id):
+    with conn() as c:
+        row=c.execute("SELECT filename FROM voice_notes WHERE id=?",(voice_id,)).fetchone()
+        if not row: return jsonify(error="voice note not found"),404
+        c.execute("DELETE FROM voice_notes WHERE id=?",(voice_id,))
+    (VOICE/Path(row[0]).name).unlink(missing_ok=True)
+    return jsonify(ok=True)
+
+@app.route("/api/economic-events",methods=["GET","POST"])
+def economic_events():
+    with conn() as c:
+        if request.method=="POST":
+            d=request.get_json(force=True)
+            if not d.get("event_time") or not d.get("title"): return jsonify(error="time and title required"),400
+            cur=c.execute("INSERT INTO economic_events(event_time,currency,impact,title,note,created_at) VALUES(?,?,?,?,?,?)",(d["event_time"],d.get("currency",""),d.get("impact","medium"),d["title"],d.get("note",""),now_iso()))
+            return jsonify(ok=True,id=cur.lastrowid)
+        rows=c.execute("SELECT * FROM economic_events ORDER BY event_time").fetchall()
+    return jsonify([rowdict(x) for x in rows])
+
+@app.delete("/api/economic-events/<int:event_id>")
+def delete_economic_event(event_id):
+    with conn() as c: c.execute("DELETE FROM economic_events WHERE id=?",(event_id,))
+    return jsonify(ok=True)
+
+@app.route("/api/prop-challenges",methods=["GET","POST"])
+def prop_challenges():
+    with conn() as c:
+        if request.method=="POST":
+            d=request.get_json(force=True); name=(d.get("name") or "Prop challenge").strip()
+            cur=c.execute("INSERT INTO prop_challenges(name,account_id,initial_balance,profit_target,max_daily_loss,max_total_drawdown,start_date,end_date,active,created_at) VALUES(?,?,?,?,?,?,?,?,1,?)",
+              (name,d.get("account_id"),to_float(d.get("initial_balance")),to_float(d.get("profit_target")),to_float(d.get("max_daily_loss")),to_float(d.get("max_total_drawdown")),d.get("start_date"),d.get("end_date"),now_iso()))
+            return jsonify(ok=True,id=cur.lastrowid)
+        challenges=c.execute("SELECT * FROM prop_challenges WHERE active=1 ORDER BY id DESC").fetchall(); result=[]
+        for challenge in challenges:
+            item=rowdict(challenge); args=[item["account_id"]]; date_clause=""
+            if item.get("start_date"): date_clause+=" AND substr(COALESCE(close_time,open_time),1,10)>=?"; args.append(item["start_date"])
+            if item.get("end_date"): date_clause+=" AND substr(COALESCE(close_time,open_time),1,10)<=?"; args.append(item["end_date"])
+            trades=c.execute(f"SELECT profit+commission+swap net,substr(COALESCE(close_time,open_time),1,10) day FROM trades WHERE deleted_at IS NULL AND account_id=?{date_clause}",args).fetchall()
+            net=sum(float(x["net"] or 0) for x in trades); daily={}
+            for trade in trades: daily[trade["day"]]=daily.get(trade["day"],0)+float(trade["net"] or 0)
+            worst_day=abs(min(daily.values())) if daily and min(daily.values())<0 else 0
+            running=peak=max_dd=0
+            for trade in trades: running+=float(trade["net"] or 0); peak=max(peak,running); max_dd=max(max_dd,peak-running)
+            item.update(net=round(net,2),trade_count=len(trades),profit_progress=round(net*100/item["profit_target"],1) if item["profit_target"] else 0,
+              worst_day=round(worst_day,2),max_drawdown=round(max_dd,2),status="passed" if item["profit_target"] and net>=item["profit_target"] else "failed" if (item["max_daily_loss"] and worst_day>item["max_daily_loss"]) or (item["max_total_drawdown"] and max_dd>item["max_total_drawdown"]) else "active")
+            result.append(item)
+    return jsonify(result)
+
+def _validate_candles(items):
+    candles=[]
+    for index,item in enumerate(items[:20000]):
+        try:
+            o=float(item.get("open")); h=float(item.get("high")); low=float(item.get("low")); close=float(item.get("close"))
+        except (TypeError,ValueError,AttributeError): continue
+        if low>min(o,close) or h<max(o,close) or low>h: continue
+        candles.append({"time":str(item.get("time") or index),"open":o,"high":h,"low":low,"close":close,"volume":to_float(item.get("volume"))})
+    return candles
+
+@app.route("/api/backtests",methods=["GET","POST"])
+def backtests():
+    with conn() as c:
+        if request.method=="POST":
+            d=request.get_json(force=True); candles=_validate_candles(d.get("candles") or [])
+            if len(candles)<20: return jsonify(error="at least 20 valid OHLC candles are required"),400
+            name=(d.get("name") or f"{d.get('symbol','Market')} replay").strip(); initial=to_float(d.get("initial_balance"),10000)
+            cur=c.execute("INSERT INTO backtest_runs(name,symbol,timeframe,initial_balance,balance,candles,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+              (name,clean_symbol(d.get("symbol") or "MARKET"),d.get("timeframe","M5"),initial,initial,json.dumps(candles,separators=(',',':')),"active",now_iso(),now_iso()))
+            return jsonify(ok=True,id=cur.lastrowid,candles=len(candles))
+        rows=c.execute("""SELECT r.id,r.name,r.symbol,r.timeframe,r.initial_balance,r.balance,r.status,r.created_at,r.updated_at,
+          COUNT(t.id) trade_count,COALESCE(SUM(t.profit),0) pnl FROM backtest_runs r LEFT JOIN backtest_trades t ON t.run_id=r.id GROUP BY r.id ORDER BY r.id DESC""").fetchall()
+    return jsonify([rowdict(x) for x in rows])
+
+@app.get("/api/backtests/<int:run_id>")
+def get_backtest(run_id):
+    with conn() as c:
+        run=c.execute("SELECT * FROM backtest_runs WHERE id=?",(run_id,)).fetchone()
+        if not run: return jsonify(error="backtest not found"),404
+        trades=c.execute("SELECT * FROM backtest_trades WHERE run_id=? ORDER BY id",(run_id,)).fetchall()
+    item=rowdict(run); item["candles"]=json.loads(item["candles"] or "[]"); item["trades"]=[rowdict(x) for x in trades]
+    return jsonify(item)
+
+@app.post("/api/backtests/<int:run_id>/trades")
+def add_backtest_trade(run_id):
+    d=request.get_json(force=True); side=str(d.get("side") or "BUY").upper()
+    if side not in ("BUY","SELL"): return jsonify(error="invalid side"),400
+    with conn() as c:
+        run=c.execute("SELECT * FROM backtest_runs WHERE id=?",(run_id,)).fetchone()
+        if not run: return jsonify(error="backtest not found"),404
+        candles=json.loads(run["candles"] or "[]"); entry_index=int(d.get("entry_index",-1)); exit_index=int(d.get("exit_index",-1))
+        if not (0<=entry_index<exit_index<len(candles)): return jsonify(error="invalid replay range"),400
+        entry=to_float(d.get("entry"),candles[entry_index]["close"]); exit_price=to_float(d.get("exit"),candles[exit_index]["close"]); volume=max(.01,to_float(d.get("volume"),1))
+        multiplier=1 if side=="BUY" else -1; profit=round((exit_price-entry)*volume*multiplier,5)
+        cur=c.execute("INSERT INTO backtest_trades(run_id,side,entry_index,exit_index,entry,exit,volume,profit,setup,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          (run_id,side,entry_index,exit_index,entry,exit_price,volume,profit,d.get("setup","Replay"),now_iso()))
+        balance=float(run["balance"] or run["initial_balance"])+profit
+        c.execute("UPDATE backtest_runs SET balance=?,updated_at=? WHERE id=?",(balance,now_iso(),run_id))
+    return jsonify(ok=True,id=cur.lastrowid,profit=profit,balance=round(balance,2))
+
+@app.post("/api/backtests/<int:run_id>/convert")
+def convert_backtest(run_id):
+    d=request.get_json(silent=True) or {}; account_id=d.get("account_id")
+    with conn() as c:
+        run=c.execute("SELECT * FROM backtest_runs WHERE id=?",(run_id,)).fetchone()
+        if not run: return jsonify(error="backtest not found"),404
+        candles=json.loads(run["candles"] or "[]"); rows=c.execute("SELECT * FROM backtest_trades WHERE run_id=? ORDER BY id",(run_id,)).fetchall(); imported=0
+        if not account_id:
+            default=c.execute("SELECT id FROM accounts ORDER BY is_default DESC,id LIMIT 1").fetchone(); account_id=default[0] if default else None
+        for trade in rows:
+            ticket=f"BT-{run_id}-{trade['id']}"
+            if c.execute("SELECT id FROM trades WHERE ticket=?",(ticket,)).fetchone(): continue
+            entry_candle=candles[trade["entry_index"]]; exit_candle=candles[trade["exit_index"]]
+            cur=c.execute("""INSERT INTO trades(ticket,symbol,timeframe,side,volume,open_time,close_time,entry,exit,profit,setup,source,trade_status,account_id,created_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(ticket,run["symbol"],run["timeframe"],trade["side"],trade["volume"],entry_candle["time"],exit_candle["time"],trade["entry"],trade["exit"],trade["profit"],trade["setup"],"Backtest","Closed",account_id,now_iso()))
+            record_event(c,cur.lastrowid,"backtest","Converted from candle replay",{"run_id":run_id,"backtest_trade_id":trade["id"]}); imported+=1
+    return jsonify(ok=True,imported=imported)
+
+@app.delete("/api/backtests/<int:run_id>")
+def delete_backtest(run_id):
+    with conn() as c: c.execute("DELETE FROM backtest_runs WHERE id=?",(run_id,))
+    return jsonify(ok=True)
+
+@app.post("/api/coach-links")
+def create_coach_link():
+    d=request.get_json(silent=True) or {}; days=max(1,min(30,int(d.get("days",7)))); token=secrets.token_urlsafe(24)
+    expires=(datetime.now()+timedelta(days=days)).isoformat(timespec="seconds")
+    with conn() as c: c.execute("INSERT INTO coach_links(token,expires_at,created_at) VALUES(?,?,?)",(token,expires,now_iso()))
+    return jsonify(ok=True,url=f"{request.url_root.rstrip('/')}/share/{token}",expires_at=expires)
+
+@app.get("/share/<token>")
+def coach_report(token):
+    with conn() as c:
+        link=c.execute("SELECT * FROM coach_links WHERE token=?",(token,)).fetchone()
+        if not link: return Response("Report not found",404)
+        try:
+            if datetime.fromisoformat(link["expires_at"])<datetime.now(): return Response("Report expired",410)
+        except ValueError: return Response("Report expired",410)
+        rows=c.execute("SELECT symbol,side,setup,session,close_time,profit+commission+swap net,plan_followed,emotion_before FROM trades WHERE deleted_at IS NULL ORDER BY COALESCE(close_time,open_time,created_at) DESC LIMIT 100").fetchall()
+    nets=[float(x["net"] or 0) for x in rows]; wins=[x for x in nets if x>0]
+    cards=f"<div class='metrics'><article><small>Net P/L</small><b>{sum(nets):,.2f}</b></article><article><small>Win rate</small><b>{(len(wins)*100/len(nets) if nets else 0):.1f}%</b></article><article><small>Trades</small><b>{len(rows)}</b></article></div>"
+    body="".join(f"<tr><td>{str(x['close_time'] or '')[:10]}</td><td>{x['symbol']}</td><td>{x['side']}</td><td>{x['setup'] or '—'}</td><td class='{'pos' if float(x['net'] or 0)>=0 else 'neg'}'>{float(x['net'] or 0):,.2f}</td><td>{x['plan_followed'] or '—'}</td></tr>" for x in rows)
+    return Response(f"""<!doctype html><html lang='fa' dir='rtl'><meta charset='utf-8'><meta name='viewport' content='width=device-width'><title>TradeDesk Coach Report</title><style>body{{font-family:Tahoma;background:#071018;color:#edf7f5;margin:0;padding:32px}}main{{max-width:980px;margin:auto}}h1{{margin-bottom:6px}}.muted{{color:#8da6a2}}.metrics{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:28px 0}}article,table{{background:#101d27;border:1px solid #223744;border-radius:16px}}article{{padding:20px}}article b{{display:block;font-size:28px;margin-top:8px}}table{{width:100%;border-collapse:collapse;overflow:hidden}}th,td{{padding:12px;border-bottom:1px solid #223744;text-align:right}}.pos{{color:#36dda9}}.neg{{color:#ff6d82}}@media(max-width:650px){{body{{padding:14px}}.metrics{{grid-template-columns:1fr}}table{{font-size:12px}}}}</style><main><h1>گزارش مربی TradeDesk</h1><p class='muted'>گزارش فقط‌خواندنی · اعتبار تا {link['expires_at'][:10]}</p>{cards}<table><thead><tr><th>تاریخ</th><th>نماد</th><th>جهت</th><th>ستاپ</th><th>نتیجه</th><th>پلن</th></tr></thead><tbody>{body}</tbody></table></main></html>""",mimetype="text/html")
+
+@app.route("/api/playbooks",methods=["GET","POST"])
+def playbooks():
+    with conn() as c:
+        if request.method=="POST":
+            d=request.get_json(force=True); name=(d.get("name") or "").strip()
+            if not name: return jsonify(error="name required"),400
+            c.execute("INSERT INTO playbooks(name,description,rules,created_at) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET description=excluded.description,rules=excluded.rules",
+              (name,d.get("description",""),json.dumps(d.get("rules",[]),ensure_ascii=False),now_iso()))
+            return jsonify(ok=True)
+        rows=c.execute("SELECT * FROM playbooks WHERE active=1 ORDER BY name").fetchall()
+    result=[]
+    for row in rows:
+        item=rowdict(row)
+        try: item["rules"]=json.loads(item["rules"] or "[]")
+        except json.JSONDecodeError: item["rules"]=[]
+        result.append(item)
+    return jsonify(result)
 @app.route("/api/checklist",methods=["GET","POST"])
 def checklist():
     with conn() as c:
@@ -239,7 +1102,10 @@ def checklist():
 def review():
     if request.method=="POST":
         d=request.get_json(force=True); day=d.get("day") or date.today().isoformat()
-        with conn() as c: c.execute("""INSERT INTO daily_reviews VALUES(?,?,?,?,?) ON CONFLICT(day) DO UPDATE SET mood=excluded.mood,focus=excluded.focus,discipline=excluded.discipline,notes=excluded.notes""",(day,d.get("mood"),d.get("focus"),d.get("discipline"),d.get("notes")))
+        readiness_values=[to_float(d.get(x)) for x in ("focus","discipline","sleep","energy")]
+        readiness_values.append(max(1,6-to_float(d.get("stress"))))
+        readiness=round(sum(readiness_values)/len(readiness_values)) if readiness_values else 0
+        with conn() as c: c.execute("""INSERT INTO daily_reviews(day,mood,focus,discipline,notes,sleep,energy,stress,readiness,lesson) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(day) DO UPDATE SET mood=excluded.mood,focus=excluded.focus,discipline=excluded.discipline,notes=excluded.notes,sleep=excluded.sleep,energy=excluded.energy,stress=excluded.stress,readiness=excluded.readiness,lesson=excluded.lesson""",(day,d.get("mood"),d.get("focus"),d.get("discipline"),d.get("notes"),d.get("sleep"),d.get("energy"),d.get("stress"),readiness,d.get("lesson")))
         return jsonify(ok=True)
     with conn() as c: return jsonify([rowdict(x) for x in c.execute("SELECT * FROM daily_reviews ORDER BY day DESC")])
 @app.route("/api/goals",methods=["GET","POST"])
@@ -258,4 +1124,5 @@ def export_csv():
     else: w.writerow(["No trades"])
     mem=io.BytesIO(("\ufeff"+out.getvalue()).encode("utf-8")); mem.seek(0)
     return send_file(mem,mimetype="text/csv",as_attachment=True,download_name="tradedesk_trades.csv")
-if __name__=="__main__": app.run(host="0.0.0.0",port=5050,debug=False)
+if __name__=="__main__":
+    app.run(host=os.environ.get("HOST","0.0.0.0"),port=int(os.environ.get("PORT","5050")),debug=False)

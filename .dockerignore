@@ -1,0 +1,10 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.py[cod]
+.env
+data
+mt5
+README_FA.md
+run_windows.bat
