@@ -12,9 +12,9 @@
   "theme_color": "#07131a",
   "icons": [
     {
-      "src": "/static/icon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
+      "src": "/static/deer.png",
+      "sizes": "299x299",
+      "type": "image/png",
       "purpose": "any maskable"
     }
   ]

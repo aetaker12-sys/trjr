@@ -301,7 +301,7 @@ function setupMobileNavigation(){
 }
 
 function setupBrand(){
-  const mark=$(".brand-mark");if(mark)mark.innerHTML='<svg viewBox="0 0 64 64" aria-label="Deer"><path d="M20 8 10 2l5 16-9-5 8 15c1-5 4-8 8-10M44 8 54 2l-5 16 9-5-8 15c-1-5-4-8-8-10M20 22c3-6 21-6 24 0l-2 20-10 14-10-14-2-20Zm7 10 5 4 5-4-2 11h-6l-2-11Z"/></svg>';
+  const mark=$(".brand-mark");if(mark)mark.innerHTML='<img src="/static/deer.png" alt="TradeDesk deer logo">';
 }
 
 const defaultTvSymbols=[{name:"OANDA:XAUUSD",displayName:"Gold"},{name:"FX:EURUSD",displayName:"EUR/USD"},{name:"BITSTAMP:BTCUSD",displayName:"Bitcoin"},{name:"FOREXCOM:DJI",displayName:"Dow Jones"}];

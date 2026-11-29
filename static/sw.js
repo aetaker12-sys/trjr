@@ -1,8 +1,9 @@
-const CACHE = "tradedesk-static-v11-navigation";
+const CACHE = "tradedesk-static-v12-deer-logo";
 const STATIC_ASSETS = [
   "/static/style.css",
   "/static/app.js",
   "/static/pro.js",
+  "/static/deer.png",
   "/static/icon.svg",
   "/static/manifest.webmanifest"
 ];
