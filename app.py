@@ -1,12 +1,13 @@
-from flask import Flask, Response, render_template, request, jsonify, send_file, send_from_directory
+from flask import Flask, Response, render_template, request, jsonify, send_file, send_from_directory, session, g, redirect, url_for, has_request_context
 from werkzeug.utils import secure_filename
+from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
 from datetime import datetime, date, timedelta
 from pathlib import Path
 from contextlib import contextmanager
 from dotenv import load_dotenv
 from html.parser import HTMLParser
-import sqlite3, os, csv, io, hmac, shutil, json, hashlib, re, math, secrets, mimetypes
+import sqlite3, os, csv, io, hmac, shutil, json, hashlib, re, math, secrets, mimetypes, base64, binascii
 
 try:
     from pypdf import PdfReader
@@ -26,11 +27,15 @@ SHOTS=DATA_DIR/"screenshots"
 IMPORTS=DATA_DIR/"imports"
 VOICE=DATA_DIR/"voice"
 DATA_DIR.mkdir(parents=True,exist_ok=True); SHOTS.mkdir(parents=True,exist_ok=True); IMPORTS.mkdir(parents=True,exist_ok=True); VOICE.mkdir(parents=True,exist_ok=True)
+USERS_DB=DATA_DIR/"users.db"
 MT5_DROP=Path(os.environ.get("TRADEDESK_MT5_DROP", str(Path(os.environ.get("APPDATA", str(Path.home())))/"MetaQuotes"/"Terminal"/"Common"/"Files"/"TradeDeskPro")))
 AUTH_USER=os.environ.get("TRADEDESK_USERNAME","")
 AUTH_PASSWORD=os.environ.get("TRADEDESK_PASSWORD","")
 API_TOKEN=os.environ.get("TRADEDESK_API_TOKEN","")
 AUTH_ENABLED=os.environ.get("TRADEDESK_AUTH_ENABLED","true" if ENVIRONMENT=="production" else "false").lower() in ("1","true","yes","on")
+MULTIUSER_ENABLED=os.environ.get("TRADEDESK_MULTIUSER_ENABLED","false").lower() in ("1","true","yes","on")
+ALLOW_REGISTRATION=os.environ.get("TRADEDESK_ALLOW_REGISTRATION","false").lower() in ("1","true","yes","on")
+REGISTRATION_CODE=os.environ.get("TRADEDESK_REGISTRATION_CODE","")
 if bool(AUTH_USER) != bool(AUTH_PASSWORD):
     raise RuntimeError("TRADEDESK_USERNAME and TRADEDESK_PASSWORD must be set together")
 if ENVIRONMENT == "production" and AUTH_ENABLED and not (AUTH_USER and AUTH_PASSWORD):
@@ -38,13 +43,17 @@ if ENVIRONMENT == "production" and AUTH_ENABLED and not (AUTH_USER and AUTH_PASS
 
 app=Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"]=int(os.environ.get("TRADEDESK_MAX_UPLOAD_MB","30"))*1024*1024
+app.secret_key=os.environ.get("TRADEDESK_SECRET_KEY") or (secrets.token_hex(32) if ENVIRONMENT!="production" else "")
+if MULTIUSER_ENABLED and ENVIRONMENT=="production" and not app.secret_key:
+    raise RuntimeError("Production multi-user mode requires TRADEDESK_SECRET_KEY")
+app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=ENVIRONMENT=="production")
 if os.environ.get("TRADEDESK_TRUST_PROXY","").lower() in ("1","true","yes"):
     app.wsgi_app=ProxyFix(app.wsgi_app,x_for=1,x_proto=1,x_host=1)
 
 def _same(left,right):
     return bool(left) and bool(right) and hmac.compare_digest(str(left).encode(),str(right).encode())
 
-def _authorized():
+def _legacy_authorized():
     if not AUTH_ENABLED or not (AUTH_USER or API_TOKEN):
         return True
     auth=request.authorization
@@ -57,12 +66,69 @@ def _authorized():
             return True
     return False
 
+def identity_conn():
+    c=sqlite3.connect(USERS_DB,timeout=30)
+    c.row_factory=sqlite3.Row
+    c.execute("PRAGMA busy_timeout=30000")
+    return c
+
+def init_identity_store():
+    with identity_conn() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS users(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE COLLATE NOCASE NOT NULL,
+          password_hash TEXT NOT NULL, api_key TEXT UNIQUE NOT NULL, data_key TEXT UNIQUE NOT NULL,
+          created_at TEXT NOT NULL, active INTEGER DEFAULT 1)""")
+        if AUTH_USER and AUTH_PASSWORD and not c.execute("SELECT 1 FROM users WHERE username=?",(AUTH_USER,)).fetchone():
+            c.execute("INSERT INTO users(username,password_hash,api_key,data_key,created_at) VALUES(?,?,?,?,?)",
+              (AUTH_USER,generate_password_hash(AUTH_PASSWORD),API_TOKEN or secrets.token_urlsafe(32),"legacy",datetime.now().isoformat(timespec="seconds")))
+
+def user_locations(user):
+    if not user or user["data_key"]=="legacy":
+        return {"db":DB,"screenshots":SHOTS,"imports":IMPORTS,"voice":VOICE}
+    root=DATA_DIR/"users"/str(user["data_key"])
+    locations={"db":root/"tradedesk_pro.db","screenshots":root/"screenshots","imports":root/"imports","voice":root/"voice"}
+    root.mkdir(parents=True,exist_ok=True)
+    for key in ("screenshots","imports","voice"): locations[key].mkdir(parents=True,exist_ok=True)
+    return locations
+
+def set_request_user(user):
+    g.user=dict(user) if user else None
+    g.locations=user_locations(user)
+
+def user_from_api_key(value):
+    if not value: return None
+    with identity_conn() as c:
+        rows=c.execute("SELECT * FROM users WHERE active=1").fetchall()
+    return next((row for row in rows if _same(value,row["api_key"])),None)
+
+def current_storage(kind):
+    if has_request_context() and hasattr(g,"locations"):
+        return Path(g.locations[kind])
+    return {"db":DB,"screenshots":SHOTS,"imports":IMPORTS,"voice":VOICE}[kind]
+
 @app.before_request
 def require_authentication():
-    if request.path=="/healthz" or request.path.startswith("/share/"):
-        return None
-    if not _authorized():
-        return Response("Authentication required",401,{"WWW-Authenticate":'Basic realm="TradeDesk Pro", charset="UTF-8"'})
+    public=request.path in ("/healthz","/login","/register") or request.path.startswith(("/static/","/share/"))
+    if MULTIUSER_ENABLED:
+        header=request.headers.get("Authorization","")
+        bearer=header[7:].strip() if header.lower().startswith("bearer ") else ""
+        api_user=user_from_api_key(request.headers.get("X-API-Key","") or bearer)
+        session_user=None
+        if session.get("user_id"):
+            with identity_conn() as c: session_user=c.execute("SELECT * FROM users WHERE id=? AND active=1",(session["user_id"],)).fetchone()
+        if api_user or session_user:
+            set_request_user(api_user or session_user)
+        elif AUTH_ENABLED and _legacy_authorized():
+            set_request_user(None)
+        elif not public:
+            if request.path.startswith("/api/"): return jsonify(error="authentication required"),401
+            return redirect(url_for("login",next=request.full_path if request.query_string else request.path))
+        else:
+            set_request_user(None)
+    else:
+        set_request_user(None)
+        if not public and not _legacy_authorized():
+            return Response("Authentication required",401,{"WWW-Authenticate":'Basic realm="TradeDesk Pro", charset="UTF-8"'})
     origin=request.headers.get("Origin")
     if request.method in ("POST","PUT","PATCH","DELETE") and origin:
         expected=f"{request.scheme}://{request.host}"
@@ -84,7 +150,7 @@ def security_headers(response):
 
 @contextmanager
 def conn():
-    c=sqlite3.connect(DB,timeout=30)
+    c=sqlite3.connect(current_storage("db"),timeout=30)
     c.row_factory=sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
     c.execute("PRAGMA busy_timeout=30000")
@@ -229,10 +295,68 @@ def init():
                 c.execute("UPDATE voice_notes SET trade_id=? WHERE trade_id=?",(keeper["id"],extra["id"]))
                 c.execute("DELETE FROM trades WHERE id=?",(extra["id"],))
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_mt5_position_unique ON trades(position_id) WHERE source='MT5' AND COALESCE(position_id,'')<>''")
+init_identity_store()
 init()
 def rowdict(r): return dict(r)
 
 def now_iso(): return datetime.now().isoformat(timespec="seconds")
+
+def valid_username(value):
+    value=str(value or "").strip()
+    return value if 3<=len(value)<=80 and re.fullmatch(r"[A-Za-z0-9_.@+-]+",value) else ""
+
+@app.route("/login",methods=["GET","POST"])
+def login():
+    if not MULTIUSER_ENABLED: return redirect(url_for("home"))
+    error=""
+    if request.method=="POST":
+        username=valid_username(request.form.get("username")); password=request.form.get("password","")
+        with identity_conn() as c: user=c.execute("SELECT * FROM users WHERE username=? AND active=1",(username,)).fetchone() if username else None
+        if user and check_password_hash(user["password_hash"],password):
+            session.clear(); session["user_id"]=user["id"]
+            target=request.args.get("next","")
+            return redirect(target if target.startswith("/") and not target.startswith("//") else url_for("home"))
+        error="نام کاربری یا رمز عبور نادرست است."
+    return render_template("auth.html",mode="login",error=error,registration_enabled=ALLOW_REGISTRATION)
+
+@app.route("/register",methods=["GET","POST"])
+def register():
+    if not MULTIUSER_ENABLED or not ALLOW_REGISTRATION: return redirect(url_for("login"))
+    error=""
+    if request.method=="POST":
+        username=valid_username(request.form.get("username")); password=request.form.get("password",""); confirmation=request.form.get("confirmation","")
+        if not username: error="نام کاربری باید حداقل ۳ حرف و فقط شامل حروف انگلیسی، عدد یا ایمیل باشد."
+        elif REGISTRATION_CODE and not _same(request.form.get("invite_code",""),REGISTRATION_CODE): error="کد دعوت معتبر نیست."
+        elif len(password)<10: error="رمز عبور باید حداقل ۱۰ کاراکتر باشد."
+        elif password!=confirmation: error="تکرار رمز عبور یکسان نیست."
+        else:
+            try:
+                with identity_conn() as c:
+                    cur=c.execute("INSERT INTO users(username,password_hash,api_key,data_key,created_at) VALUES(?,?,?,?,?)",
+                      (username,generate_password_hash(password),secrets.token_urlsafe(32),secrets.token_hex(12),now_iso()))
+                    user_id=cur.lastrowid
+                    user=c.execute("SELECT * FROM users WHERE id=?",(user_id,)).fetchone()
+                set_request_user(user); init(); session.clear(); session["user_id"]=user_id
+                return redirect(url_for("home"))
+            except sqlite3.IntegrityError: error="این نام کاربری قبلاً ثبت شده است."
+    return render_template("auth.html",mode="register",error=error,registration_enabled=True,invite_required=bool(REGISTRATION_CODE))
+
+@app.post("/logout")
+def logout():
+    session.clear(); return redirect(url_for("login"))
+
+@app.get("/api/profile")
+def profile():
+    if not MULTIUSER_ENABLED or not getattr(g,"user",None): return jsonify(username=AUTH_USER or "local",multiuser=MULTIUSER_ENABLED,api_key=API_TOKEN)
+    return jsonify(username=g.user["username"],multiuser=True,api_key=g.user["api_key"])
+
+@app.post("/api/profile/api-key")
+def rotate_api_key():
+    if not MULTIUSER_ENABLED or not getattr(g,"user",None): return jsonify(error="user account required"),400
+    token=secrets.token_urlsafe(32)
+    with identity_conn() as c: c.execute("UPDATE users SET api_key=? WHERE id=?",(token,g.user["id"]))
+    g.user["api_key"]=token
+    return jsonify(ok=True,api_key=token)
 
 def record_event(c,trade_id,event_type,title,details=None):
     c.execute("INSERT INTO trade_events(trade_id,event_type,title,details,created_at) VALUES(?,?,?,?,?)",
@@ -362,19 +486,55 @@ def permanently_delete_trade(tid):
         voice_files=[x[0] for x in c.execute("SELECT filename FROM voice_notes WHERE trade_id=?",(tid,)).fetchall()]
         c.execute("DELETE FROM trades WHERE id=?",(tid,))
     for filename in filenames+voice_files:
-        target=SHOTS/Path(filename).name
+        target=current_storage("screenshots")/Path(filename).name
         if target.is_file(): target.unlink(missing_ok=True)
     return jsonify(ok=True)
 @app.post("/api/mt5/deal")
 def mt5_deal():
     d=request.get_json(force=True); d["source"]="MT5"
     if not d.get("ticket"): return jsonify(error="ticket required"),400
-    # MT5 deal ticket is unique. Import closed deal data; enrich entry details later via position aggregation.
+    position_id=str(d.get("position_id") or "").strip(); ticket=str(d["ticket"]).strip()
+    automatic_fields=("ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","balance_before","balance_after","risk_amount","risk_percent","margin_used","rr_planned","duration_minutes","mfe","mae","trade_status")
+    with conn() as c:
+        existing=c.execute("SELECT * FROM trades WHERE source='MT5' AND position_id=?",(position_id,)).fetchone() if position_id else None
+        if not existing: existing=c.execute("SELECT * FROM trades WHERE ticket=?",(ticket,)).fetchone()
+        if existing:
+            changed={field:d.get(field) for field in automatic_fields if field in d and str(d.get(field) or "")!=str(existing[field] or "")}
+            if changed:
+                c.execute(f"UPDATE trades SET {','.join(field+'=?' for field in changed)} WHERE id=?",list(changed.values())+[existing["id"]])
+                record_event(c,existing["id"],"sync","Trade updated from MT5 WebSync",{"fields":list(changed)})
+            return jsonify(ok=True,id=existing["id"],updated=bool(changed))
+    # New closed position. Later calls are idempotent and update this same row.
     return save_trade()
+
+@app.post("/api/mt5/screenshot")
+def mt5_screenshot():
+    d=request.get_json(force=True); position_id=str(d.get("position_id") or "").strip(); frame=re.sub(r"[^A-Za-z0-9]","",str(d.get("timeframe") or "Chart").upper())[:12] or "Chart"
+    encoded=str(d.get("image_base64") or "")
+    if not position_id or not encoded: return jsonify(error="position_id and image_base64 required"),400
+    if len(encoded)>12_000_000: return jsonify(error="screenshot too large"),413
+    try: raw=base64.b64decode(encoded,validate=True)
+    except (binascii.Error,ValueError): return jsonify(error="invalid base64 image"),400
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"): ext=".png"
+    elif raw.startswith(b"\xff\xd8\xff"): ext=".jpg"
+    else: return jsonify(error="only PNG or JPEG screenshots are accepted"),400
+    with conn() as c:
+        trade=c.execute("SELECT id FROM trades WHERE source='MT5' AND position_id=?",(position_id,)).fetchone()
+        if not trade: return jsonify(error="trade not found; send deal first"),404
+        filename=f"web_{trade['id']}_{secure_filename(position_id)}_{frame}{ext}"
+        (current_storage("screenshots")/filename).write_bytes(raw)
+        exists=c.execute("SELECT id FROM trade_screenshots WHERE trade_id=? AND filename=?",(trade["id"],filename)).fetchone()
+        if not exists:
+            c.execute("INSERT INTO trade_screenshots(trade_id,filename,caption,created_at) VALUES(?,?,?,?)",(trade["id"],filename,f"MT5 WebSync · {frame}",now_iso()))
+            record_event(c,trade["id"],"screenshot",f"{frame} screenshot received from MT5",{"filename":filename})
+        c.execute("UPDATE trades SET screenshot=? WHERE id=?",(filename,trade["id"]))
+    return jsonify(ok=True,trade_id=trade["id"],filename=filename)
 
 @app.post("/api/mt5/sync")
 def mt5_sync():
     """Import the MT5 EA's history.csv and match automatically generated chart shots."""
+    if MULTIUSER_ENABLED and getattr(g,"user",None) and g.user.get("data_key")!="legacy":
+        return jsonify(ok=False,error="Use the WebSync Expert for hosted user accounts."),400
     folder=MT5_DROP
     manifest=folder/"history.csv"
     if not manifest.exists():
@@ -421,7 +581,7 @@ def mt5_sync():
                                 if c.execute("SELECT 1 FROM deleted_screenshots WHERE filename=?",(target,)).fetchone():
                                     skipped+=1
                                     continue
-                                dest=SHOTS/target
+                                dest=current_storage("screenshots")/target
                                 if not dest.exists(): shutil.copy2(src,dest)
                                 if not c.execute("SELECT 1 FROM trade_screenshots WHERE trade_id=? AND filename=?",(trade_id,target)).fetchone():
                                     frame="H1" if "_H1_" in shot_name.upper() else "M5" if "_M5_" in shot_name.upper() else (d.get("timeframe") or "")
@@ -479,7 +639,7 @@ def upload(tid):
             ext=Path(secure_filename(f.filename)).suffix.lower()
             if ext not in [".png",".jpg",".jpeg",".webp"]: continue
             name=f"trade_{tid}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}{ext}"
-            f.save(SHOTS/name)
+            f.save(current_storage("screenshots")/name)
             c.execute("INSERT INTO trade_screenshots(trade_id,filename,caption,created_at) VALUES(?,?,?,?)",
               (tid,name,"",datetime.now().isoformat(timespec="seconds")))
             record_event(c,tid,"screenshot","Screenshot added",{"filename":name})
@@ -490,9 +650,9 @@ def upload(tid):
 @app.get("/screenshots/<path:name>")
 def screenshot(name):
     safe=secure_filename(Path(name).name)
-    target=SHOTS/safe
+    target=current_storage("screenshots")/safe
     if not target.is_file(): return jsonify(error="screenshot not found"),404
-    return send_from_directory(SHOTS,safe)
+    return send_from_directory(current_storage("screenshots"),safe)
 @app.delete("/api/screenshots/<int:sid>")
 def delete_screenshot(sid):
     with conn() as c:
@@ -502,7 +662,7 @@ def delete_screenshot(sid):
         c.execute("INSERT OR REPLACE INTO deleted_screenshots(filename,deleted_at) VALUES(?,?)",(row["filename"],datetime.now().isoformat(timespec="seconds")))
         c.execute("UPDATE trades SET screenshot=CASE WHEN screenshot=? THEN '' ELSE screenshot END WHERE id=?",(row["filename"],row["trade_id"]))
         record_event(c,row["trade_id"],"screenshot","Screenshot removed",{"filename":row["filename"]})
-    target=SHOTS/secure_filename(Path(row["filename"]).name)
+    target=current_storage("screenshots")/secure_filename(Path(row["filename"]).name)
     try:
         if target.is_file(): target.unlink()
     except OSError:
@@ -721,7 +881,7 @@ def commit_import():
             imported+=1
         status="completed" if imported or duplicates else "needs_review"
         c.execute("UPDATE import_batches SET status=?,imported_count=?,duplicate_count=? WHERE id=?",(status,imported,duplicates,batch_id))
-    (IMPORTS/f"{batch_id}_{safe}").write_bytes(raw)
+    (current_storage("imports")/f"{batch_id}_{safe}").write_bytes(raw)
     return jsonify(ok=True,batch_id=batch_id,imported=imported,duplicates=duplicates,rejected=rejected,warnings=warnings)
 
 @app.get("/api/imports")
@@ -981,7 +1141,7 @@ def upload_voice():
     ext={"audio/webm":".webm","audio/ogg":".ogg","audio/mpeg":".mp3","audio/mp4":".m4a","audio/wav":".wav"}.get(mime,Path(upload.filename).suffix.lower() or ".webm")
     if ext not in (".webm",".ogg",".mp3",".m4a",".wav"): return jsonify(error="unsupported audio format"),400
     filename=f"voice_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}{ext}"
-    upload.save(VOICE/filename)
+    upload.save(current_storage("voice")/filename)
     trade_id=request.form.get("trade_id") or None
     with conn() as c:
         cur=c.execute("INSERT INTO voice_notes(trade_id,title,filename,mime,duration,created_at) VALUES(?,?,?,?,?,?)",(trade_id,request.form.get("title","Voice note"),filename,mime,to_float(request.form.get("duration")),now_iso()))
@@ -996,7 +1156,7 @@ def list_voice():
     with conn() as c: return jsonify([rowdict(x) for x in c.execute(sql,args).fetchall()])
 
 @app.get("/voice/<path:name>")
-def voice_file(name): return send_from_directory(VOICE,Path(name).name,as_attachment=False)
+def voice_file(name): return send_from_directory(current_storage("voice"),Path(name).name,as_attachment=False)
 
 @app.delete("/api/voice/<int:voice_id>")
 def delete_voice(voice_id):
@@ -1004,7 +1164,7 @@ def delete_voice(voice_id):
         row=c.execute("SELECT filename FROM voice_notes WHERE id=?",(voice_id,)).fetchone()
         if not row: return jsonify(error="voice note not found"),404
         c.execute("DELETE FROM voice_notes WHERE id=?",(voice_id,))
-    (VOICE/Path(row[0]).name).unlink(missing_ok=True)
+    (current_storage("voice")/Path(row[0]).name).unlink(missing_ok=True)
     return jsonify(ok=True)
 
 @app.route("/api/economic-events",methods=["GET","POST"])
@@ -1122,13 +1282,18 @@ def delete_backtest(run_id):
 
 @app.post("/api/coach-links")
 def create_coach_link():
-    d=request.get_json(silent=True) or {}; days=max(1,min(30,int(d.get("days",7)))); token=secrets.token_urlsafe(24)
+    d=request.get_json(silent=True) or {}; days=max(1,min(30,int(d.get("days",7)))); owner=f"u{g.user['id']}" if MULTIUSER_ENABLED and getattr(g,"user",None) else "legacy"; token=f"{owner}.{secrets.token_urlsafe(24)}"
     expires=(datetime.now()+timedelta(days=days)).isoformat(timespec="seconds")
     with conn() as c: c.execute("INSERT INTO coach_links(token,expires_at,created_at) VALUES(?,?,?)",(token,expires,now_iso()))
     return jsonify(ok=True,url=f"{request.url_root.rstrip('/')}/share/{token}",expires_at=expires)
 
 @app.get("/share/<token>")
 def coach_report(token):
+    owner=token.split(".",1)[0] if "." in token else "legacy"
+    if owner.startswith("u") and owner[1:].isdigit():
+        with identity_conn() as identity: user=identity.execute("SELECT * FROM users WHERE id=? AND active=1",(int(owner[1:]),)).fetchone()
+        if not user: return Response("Report not found",404)
+        set_request_user(user)
     with conn() as c:
         link=c.execute("SELECT * FROM coach_links WHERE token=?",(token,)).fetchone()
         if not link: return Response("Report not found",404)

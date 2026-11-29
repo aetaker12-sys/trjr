@@ -503,3 +503,16 @@ const languagePreferences=applyPreferences;applyPreferences=()=>{languagePrefere
 const languageRefresh=window.refresh;window.refresh=async()=>{await languageRefresh();applyFullLanguage()};
 $("#theme")?.addEventListener("click",()=>setTimeout(renderTradingViewWatch,20));
 applyFullLanguage();
+
+async function setupWebSyncProfile(){
+  const key=$("#expertApiKey");if(!key)return;
+  try{
+    const profile=await api("/api/profile");key.value=profile.api_key||"";$("#profileName").textContent=profile.username?`${tr("حساب","Account")}: ${profile.username}`:"";
+    $("#logoutButton").hidden=!profile.multiuser;
+  }catch(error){key.value=""}
+  $("#toggleApiKey").onclick=()=>{key.type=key.type==="password"?"text":"password";$("#toggleApiKey").textContent=key.type==="password"?tr("نمایش","Show"):tr("پنهان","Hide")};
+  $("#copyExpertConfig").onclick=async()=>{await navigator.clipboard.writeText(`ServerURL=${$("#expertServerUrl").value}\nApiKey=${key.value}`);toast(tr("تنظیمات اکسپرت کپی شد","Expert settings copied"))};
+  $("#rotateApiKey").onclick=async()=>{if(!confirm(tr("کلید قبلی از کار می‌افتد. کلید جدید ساخته شود؟","The previous key will stop working. Create a new key?")))return;const result=await api("/api/profile/api-key",{method:"POST"});key.value=result.api_key;key.type="text";toast(tr("کلید جدید ساخته شد","New key created"))};
+  $("#logoutButton").onclick=async()=>{await fetch("/logout",{method:"POST"});location.href="/login"};
+}
+setupWebSyncProfile();
