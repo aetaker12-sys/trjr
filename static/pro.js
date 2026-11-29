@@ -27,6 +27,10 @@ window.showPage=id=>{
   baseShowPage(id);
   history.replaceState(null,"",`#${id}`);
   $("#sidebar")?.classList.remove("mobile-open");
+  $$("[data-mobile-page]").forEach(button=>button.classList.toggle("active",button.dataset.mobilePage===id));
+  const secondaryPages=["tools","analytics","calendar","accounts","imports","notes","backtest","plans"];
+  $("#mobileToolsTrigger")?.classList.toggle("active",secondaryPages.includes(id));
+  $("#mobileToolsDrawer")?.classList.remove("open");
   if(id==="backtest")loadBacktestRuns();
   if(id==="notes")loadNotes();
   if(id==="tools")loadTools();
@@ -66,7 +70,7 @@ window.detail=async id=>{
   const trade=state.trades.find(x=>x.id===id)||state.journalRows.find(x=>x.id===id);
   const head=$("#modal .modalhead");if(!head||!trade)return;
   const actions=document.createElement("div");actions.className="trade-actions detail-actions";
-  actions.innerHTML=`<button class="outline" onclick="toggleBookmark(${id},${trade.bookmarked?0:1})">${trade.bookmarked?"★ حذف نشان":"☆ نشان‌کردن"}</button><button class="dangerbtn" onclick="trashTrade(${id})">انتقال به سطل</button><button class="iconbtn" onclick="closeModal()">×</button>`;
+  actions.innerHTML=`<button class="outline" onclick="toggleBookmark(${id},${trade.bookmarked?0:1})">${trade.bookmarked?tr("★ حذف نشان","★ Remove bookmark"):tr("☆ نشان‌کردن","☆ Bookmark")}</button><button class="dangerbtn" onclick="trashTrade(${id})">${tr("انتقال به سطل","Move to trash")}</button><button class="iconbtn" onclick="closeModal()">×</button>`;
   head.querySelector("button[onclick='closeModal()']")?.remove();head.appendChild(actions);
 };
 
@@ -75,9 +79,9 @@ window.tradeRows=rows=>{
   if(!rows.length)return empty(state.journalView==="trash"?"سطل زباله خالی است.":"هنوز معامله‌ای ثبت نشده است.");
   return rows.map(t=>{
     const net=nval(t.profit)+nval(t.commission)+nval(t.swap),[icon,type]=symbolMeta(t.symbol);
-    const context=[t.setup,t.session,t.emotion_before,t.execution_grade].filter(Boolean);
-    const trashActions=t.deleted_at?`<button class="outline" onclick="event.stopPropagation();restoreTrade(${t.id})">بازیابی</button><button class="dangerbtn" onclick="event.stopPropagation();deleteTradeForever(${t.id})">حذف قطعی</button>`:`<button class="textbtn bookmark ${t.bookmarked?"active":""}" onclick="event.stopPropagation();toggleBookmark(${t.id},${t.bookmarked?0:1})">${t.bookmarked?"★":"☆"}</button><button class="outline" onclick="event.stopPropagation();detail(${t.id})">جزئیات</button>`;
-    return `<article class="trade-row" onclick="${t.deleted_at?"":"detail("+t.id+")"}"><span class="symbol-icon ${type}">${icon}</span><div class="trade-symbol"><b>${esc(t.symbol)}</b><small class="${String(t.side).includes("BUY")?"pos":"neg"}">${esc(t.side||"—")} · ${esc(t.timeframe||"—")}</small></div><div class="trade-meta"><b>${formatDate(t.close_time||t.open_time)}</b><small>${esc(t.setup||"بدون ستاپ")} · ${esc(t.session||"بدون سشن")}</small></div><div class="trade-context">${context.map(x=>`<span class="chip">${esc(x)}</span>`).join("")||`<span class="chip">نیازمند بازبینی</span>`}</div><div class="trade-pnl ${net>=0?"pos":"neg"}">${money(net)}<small>${t.risk_amount?number(net/nval(t.risk_amount))+"R":"—"}</small></div><div class="trade-actions">${trashActions}</div></article>`;
+    const context=[t.setup,t.session,t.emotion_before,t.execution_grade].filter(Boolean).map(tradeTerm);
+    const trashActions=t.deleted_at?`<button class="outline" onclick="event.stopPropagation();restoreTrade(${t.id})">${tr("بازیابی","Restore")}</button><button class="dangerbtn" onclick="event.stopPropagation();deleteTradeForever(${t.id})">${tr("حذف قطعی","Delete permanently")}</button>`:`<button class="textbtn bookmark ${t.bookmarked?"active":""}" onclick="event.stopPropagation();toggleBookmark(${t.id},${t.bookmarked?0:1})">${t.bookmarked?"★":"☆"}</button><button class="outline" onclick="event.stopPropagation();detail(${t.id})">${tr("جزئیات","Details")}</button>`;
+    return `<article class="trade-row" onclick="${t.deleted_at?"":"detail("+t.id+")"}"><span class="symbol-icon ${type}">${icon}</span><div class="trade-symbol"><b>${esc(t.symbol)}</b><small class="${String(t.side).includes("BUY")?"pos":"neg"}">${esc(tradeTerm(t.side||"—"))} · ${esc(t.timeframe||"—")}</small></div><div class="trade-meta"><b>${formatDate(t.close_time||t.open_time)}</b><small>${esc(t.setup?tradeTerm(t.setup):tr("بدون ستاپ","No setup"))} · ${esc(t.session?tradeTerm(t.session):tr("بدون سشن","No session"))}</small></div><div class="trade-context">${context.map(x=>`<span class="chip">${esc(x)}</span>`).join("")||`<span class="chip">${tr("نیازمند بازبینی","Needs review")}</span>`}</div><div class="trade-pnl ${net>=0?"pos":"neg"}">${money(net)}<small>${t.risk_amount?number(net/nval(t.risk_amount))+"R":"—"}</small></div><div class="trade-actions">${trashActions}</div></article>`;
   }).join("");
 };
 
@@ -205,7 +209,10 @@ window.deleteVoice=async id=>{await api(`/api/voice/${id}`,{method:"DELETE"});aw
 /* ---------- Trader tools ---------- */
 const sessions=[{name:"Sydney",start:21,end:6},{name:"Tokyo",start:0,end:9},{name:"London",start:8,end:17},{name:"New York",start:13,end:22}];
 function sessionOpen(hour,start,end){return start<end?hour>=start&&hour<end:hour>=start||hour<end}
-function renderSessionClock(){const now=new Date(),hour=now.getUTCHours()+now.getUTCMinutes()/60;$("#sessionClock").innerHTML=sessions.map(s=>{const open=sessionOpen(hour,s.start,s.end);return `<div class="session-item ${open?"open":""}"><b>${s.name}</b><small>${open?"● باز":"○ بسته"} · ${String(s.start).padStart(2,"0")}:00–${String(s.end).padStart(2,"0")}:00 UTC</small></div>`}).join("");const open=sessions.filter(s=>sessionOpen(hour,s.start,s.end)).map(s=>s.name);$("#marketStatus").textContent=open.length?open.join(" + "):"بازارها بسته"}
+const clockDigits=value=>state.lang==="fa"?String(value).replace(/\d/g,d=>"۰۱۲۳۴۵۶۷۸۹"[d]):String(value);
+function countdownTo(hour,target){let minutes=Math.ceil((((target-hour)+24)%24)*60);if(minutes>=1440)minutes=0;return clockDigits(`${String(Math.floor(minutes/60)).padStart(2,"0")}:${String(minutes%60).padStart(2,"0")}`)}
+function renderTehranClock(){const host=$("#tehranClock");if(!host)return;host.textContent=new Intl.DateTimeFormat(state.lang==="fa"?"fa-IR":"en-GB",{timeZone:"Asia/Tehran",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false}).format(new Date())}
+function renderSessionClock(){const now=new Date(),hour=now.getUTCHours()+now.getUTCMinutes()/60;$("#sessionClock").innerHTML=sessions.map(s=>{const open=sessionOpen(hour,s.start,s.end),remaining=countdownTo(hour,open?s.end:s.start),name=tradeTerm(s.name);return `<div class="session-item ${open?"open":""}"><b>${name}</b><small>${open?tr("● باز","● Open"):tr("○ بسته","○ Closed")} · <span dir="ltr">${String(s.start).padStart(2,"0")}:00–${String(s.end).padStart(2,"0")}:00 UTC</span></small><span class="session-countdown">${open?tr("تا پایان","Until close"):tr("تا آغاز","Until open")} <strong dir="ltr">${remaining}</strong></span></div>`}).join("");const open=sessions.filter(s=>sessionOpen(hour,s.start,s.end)).map(s=>tradeTerm(s.name));$("#marketStatus").textContent=open.length?open.join(" + "):tr("بازارها بسته","Markets closed")}
 async function loadTools(){renderSessionClock();const rows=await api("/api/economic-events");$("#economicEvents").innerHTML=rows.length?rows.map(x=>`<div class="metricline"><span><b>${esc(x.currency)} · ${esc(x.title)}</b><small>${formatDate(x.event_time)} · ${esc(x.impact)}</small></span><button class="dangerbtn" onclick="deleteEconomicEvent(${x.id})">×</button></div>`).join(""):empty("رویدادی ثبت نشده است.");const latest=new Map();state.trades.forEach(t=>{if(!latest.has(t.symbol))latest.set(t.symbol,t)});$("#marketWatch").innerHTML=[...latest.values()].slice(0,10).map(t=>`<div class="metricline"><span>${symbolMeta(t.symbol)[0]} <b>${esc(t.symbol)}</b><small>${formatDate(t.close_time||t.open_time)}</small></span><b>${number(t.exit||t.entry)}</b></div>`).join("")||empty("با ثبت معامله، آخرین قیمت‌های ژورنال اینجا دیده می‌شوند.")}
 $("#addEventButton").onclick=()=>formDialog("رویداد اقتصادی",`<form class="form two"><label class="full">عنوان<input name="title" required></label><label>زمان<input name="event_time" type="datetime-local" required></label><label>ارز<input name="currency" placeholder="USD"></label><label>اهمیت<select name="impact"><option>low</option><option selected>medium</option><option>high</option></select></label><label class="full">یادداشت<textarea name="note"></textarea></label><button class="primary full" type="submit">ثبت رویداد</button></form>`,async data=>{await api("/api/economic-events",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});toast("رویداد ثبت شد");await loadTools()});
 window.deleteEconomicEvent=async id=>{await api(`/api/economic-events/${id}`,{method:"DELETE"});await loadTools()};
@@ -248,17 +255,251 @@ window.refresh=async function(){
       api(scoped("/api/summary")),api(scoped("/api/trades")),api(scoped("/api/analytics")),api(scoped("/api/analytics/advanced")),api("/api/goals"),api("/api/checklist"),api("/api/playbooks"),api("/api/accounts"),api("/api/review"),api("/api/no-trade-days"),api("/api/prop-challenges")
     ]);
     Object.assign(state,{trades,analytics,advanced,accounts,reviews,noTradeDays,challenges,journalRows:trades});
-    $("#net").textContent=money(summary.net);$("#net").className=summary.net>=0?"pos":"neg";$("#wr").textContent=pct(summary.winrate);$("#pf").textContent=number(summary.pf);$("#exp").textContent=money(summary.expectancy);$("#wins").textContent=`${number(summary.wins)} معامله سودده`;$("#avgR").textContent=number(summary.average_r)+"R";$("#drawdown").textContent=money(summary.max_drawdown);$("#planScore").textContent=pct(summary.plan_adherence);$("#processRing").style.setProperty("--score",summary.plan_adherence);
+    $("#net").textContent=money(summary.net);$("#net").className=summary.net>=0?"pos":"neg";$("#wr").textContent=pct(summary.winrate);$("#pf").textContent=number(summary.pf);$("#exp").textContent=money(summary.expectancy);$("#wins").textContent=`${number(summary.wins)} ${tr("معامله سودده","winning trades")}`;$("#avgR").textContent=number(summary.average_r)+"R";$("#drawdown").textContent=money(summary.max_drawdown);$("#planScore").textContent=pct(summary.plan_adherence);$("#processRing").style.setProperty("--score",summary.plan_adherence);
     $("#recent").innerHTML=tradeRows(trades.slice(0,6));$("#allTrades").innerHTML=tradeRows(trades);$("#journalCountBadge").textContent=number(trades.length);drawEquity(trades);
     $("#sqn").textContent=number(analytics.ratios.sqn);$("#sharpe").textContent=number(analytics.ratios.sharpe);$("#sortino").textContent=number(analytics.ratios.sortino);$("#calendarGrid").innerHTML=renderCalendar(analytics.days);$("#insights").innerHTML=renderInsights(analytics.insights);$("#behaviorBrief").innerHTML=renderInsights(analytics.insights.slice(0,2));renderAdvanced(advanced);
     $("#checklist").innerHTML=checklist.map(x=>`<label class="metricline checklist-item"><span>□ ${esc(x.title)}</span><input type="checkbox"></label>`).join("");$("#goalsList").innerHTML=goals.map(x=>`<div class="goalitem"><b>${esc(x.title)}</b><small>${number(x.current)} / ${number(x.target)} ${esc(x.unit||"")} · ${esc(x.due||"—")}</small>${progress(x.current,x.target)}</div>`).join("");$("#playbookList").innerHTML=playbooks.map(x=>`<div class="playbook"><b>${esc(x.name)}</b><p>${esc(x.description)}</p><ul>${x.rules.map(rule=>`<li>${esc(rule)}</li>`).join("")}</ul></div>`).join("");
-    renderAccounts();renderReviews();renderChallenges(challenges);await loadJournalView();const health=await api("/api/health"),status=`متصل · ${number(health.trades)} معامله`;$("#health").textContent=status;$("#sideHealth").textContent=status;applyPreferences();applyWidgetPreferences();renderSessionClock();
-  }catch(error){console.error(error);toast("خطا در دریافت اطلاعات")}
+    renderAccounts();renderReviews();renderChallenges(challenges);await loadJournalView();const health=await api("/api/health"),status=`${tr("متصل","Connected")} · ${number(health.trades)} ${tr("معامله","trades")}`;$("#health").textContent=status;$("#sideHealth").textContent=status;applyPreferences();applyWidgetPreferences();renderSessionClock();
+  }catch(error){console.error(error);toast(tr("خطا در دریافت اطلاعات","Failed to load data"))}
 };
 
 /* ---------- PWA and startup ---------- */
 let installPrompt=null;window.addEventListener("beforeinstallprompt",event=>{event.preventDefault();installPrompt=event;$("#installApp").hidden=false});$("#installApp").onclick=async()=>{if(!installPrompt)return;installPrompt.prompt();await installPrompt.userChoice;installPrompt=null;$("#installApp").hidden=true};
 if("serviceWorker" in navigator)window.addEventListener("load",()=>navigator.serviceWorker.register("/static/sw.js").catch(()=>{}));
-setInterval(renderSessionClock,60000);
+setInterval(()=>renderSessionClock(),30000);setInterval(renderTehranClock,1000);renderTehranClock();
 const route=location.hash.slice(1);if(route&&document.getElementById(route))showPage(route);
 applyWidgetPreferences();refresh();
+
+/* ---------- v4 compact workspace ---------- */
+function setupProductNavigation(){
+  const labels={discipline:["روانشناسی","Psychology"],imports:["پایگاه داده‌ها","Data hub"],tools:["ابزارها","Tools"]};
+  Object.entries(labels).forEach(([id,value])=>{const span=$(`.sidebar [data-page="${id}"] span`);if(span){span.dataset.fa=value[0];span.dataset.en=value[1];span.textContent=state.lang==="fa"?value[0]:value[1]}});
+  const original=$('.sidebar [data-page="tools"]');if(!original||$("#toolsSubmenu"))return;
+  const trigger=original.cloneNode(true);trigger.removeAttribute("data-page");trigger.id="toolsMenuTrigger";original.replaceWith(trigger);
+  const group=document.createElement("div");group.id="toolsSubmenu";group.className="tools-submenu";
+  for(const id of ["accounts","imports","notes","discipline","backtest"]){const button=$(`.sidebar [data-page="${id}"]`);if(button)group.appendChild(button)}
+  trigger.after(group);trigger.onclick=()=>{group.classList.toggle("open");trigger.classList.toggle("active",group.classList.contains("open"))};
+  const importTitle=$("#imports h2");if(importTitle){importTitle.dataset.fa="پایگاه داده‌ها";importTitle.dataset.en="Data hub";importTitle.textContent=tr("پایگاه داده‌ها","Data hub")}
+  const importsPage=$("#imports"),csvLink=$("#journal a[href='/api/export.csv']"),coach=$("#tools .coach-panel");
+  if(importsPage&&(csvLink||coach)&&!$("#reportingHub")){const hub=document.createElement("article");hub.id="reportingHub";hub.className="panel reporting-hub";hub.innerHTML=`<div class="panelhead"><div><h3>${tr("گزارش‌گیری و خروجی","Reports & export")}</h3><p>${tr("خروجی کامل داده و گزارش امن برای مربی","Complete data export and a secure coach report")}</p></div><div class="report-actions"></div></div>`;const actions=hub.querySelector(".report-actions");if(csvLink){csvLink.textContent="CSV ↓";actions.appendChild(csvLink)}if(coach)hub.appendChild(coach);importsPage.querySelector(".import-layout")?.after(hub)}
+}
+
+function setupMobileNavigation(){
+  const sidebar=$("#sidebar");if(!sidebar||$("#mobilePrimaryNav"))return;
+  const bar=document.createElement("div");bar.id="mobilePrimaryNav";bar.className="mobile-primary-nav";
+  const item=(id,icon,fa,en,extra="")=>`<button type="button" ${id?`data-mobile-page="${id}"`:extra}><i>${icon}</i><span data-fa="${fa}" data-en="${en}">${fa}</span></button>`;
+  bar.innerHTML=item("journal","↗","ژورنال","Journal")+item("discipline","◎","روانشناسی","Psychology")+item("overview","⌂","میزکار","Dashboard")+item("settings","⚙","تنظیمات","Settings")+item("","⌘","ابزارها","Tools",'id="mobileToolsTrigger"');
+  const drawer=document.createElement("div");drawer.id="mobileToolsDrawer";drawer.className="mobile-tools-drawer";
+  const secondary=[["tools","◷","ابزارهای روزانه","Daily tools"],["analytics","⌁","مرکز تحلیل","Analytics"],["calendar","□","تقویم معاملاتی","Calendar"],["accounts","◫","حساب‌ها و چالش‌ها","Accounts"],["imports","⇩","پایگاه داده‌ها","Data hub"],["notes","✎","یادداشت حرفه‌ای","Notes"],["backtest","▶","بک‌تست و ری‌پلی","Backtest"],["plans","⚑","پلن و اهداف","Plans"]];
+  drawer.innerHTML=`<div class="mobile-tools-head"><b data-fa="همه ابزارها" data-en="All tools">همه ابزارها</b><button type="button" aria-label="Close">×</button></div><div class="mobile-tools-grid">${secondary.map(([id,icon,fa,en])=>item(id,icon,fa,en)).join("")}</div>`;
+  sidebar.append(drawer,bar);
+  const current=$(".page.show")?.id;bar.querySelector(`[data-mobile-page="${current}"]`)?.classList.add("active");
+  bar.querySelectorAll("[data-mobile-page]").forEach(button=>button.onclick=()=>showPage(button.dataset.mobilePage));
+  drawer.querySelectorAll("[data-mobile-page]").forEach(button=>button.onclick=()=>showPage(button.dataset.mobilePage));
+  $("#mobileToolsTrigger").onclick=()=>drawer.classList.toggle("open");
+  drawer.querySelector(".mobile-tools-head button").onclick=()=>drawer.classList.remove("open");
+}
+
+function setupBrand(){
+  const mark=$(".brand-mark");if(mark)mark.innerHTML='<svg viewBox="0 0 64 64" aria-label="Deer"><path d="M20 8 10 2l5 16-9-5 8 15c1-5 4-8 8-10M44 8 54 2l-5 16 9-5-8 15c-1-5-4-8-8-10M20 22c3-6 21-6 24 0l-2 20-10 14-10-14-2-20Zm7 10 5 4 5-4-2 11h-6l-2-11Z"/></svg>';
+}
+
+const defaultTvSymbols=[{name:"OANDA:XAUUSD",displayName:"Gold"},{name:"FX:EURUSD",displayName:"EUR/USD"},{name:"BITSTAMP:BTCUSD",displayName:"Bitcoin"},{name:"FOREXCOM:DJI",displayName:"Dow Jones"}];
+function tvSymbols(){try{return JSON.parse(localStorage.getItem("td-tv-symbols"))||defaultTvSymbols}catch{return defaultTvSymbols}}
+function renderTradingViewWatch(){
+  const host=$("#tradingViewWatch");if(!host)return;host.innerHTML='<div class="tradingview-widget-container"><div class="tradingview-widget-container__widget"></div></div>';
+  const script=document.createElement("script");script.src="https://s3.tradingview.com/external-embedding/embed-widget-market-quotes.js";script.async=true;
+  script.text=JSON.stringify({width:"100%",height:292,symbolsGroups:[{name:tr("دیده‌بان من","My watchlist"),symbols:tvSymbols()}],showSymbolLogo:true,isTransparent:true,colorTheme:state.theme,locale:"en"});host.firstElementChild.appendChild(script);
+  $("#tvSymbolList").innerHTML=tvSymbols().map((item,index)=>`<span class="chip">${esc(item.displayName||item.name)} <button onclick="removeTvSymbol(${index})">×</button></span>`).join("");
+}
+window.removeTvSymbol=index=>{const items=tvSymbols();items.splice(index,1);localStorage.setItem("td-tv-symbols",JSON.stringify(items));renderTradingViewWatch()};
+window.addTvSymbol=()=>{const input=$("#tvSymbolInput"),value=input.value.trim().toUpperCase();if(!value)return;const name=value.includes(":")?value:`OANDA:${value}`;const items=tvSymbols();if(!items.some(x=>x.name===name))items.push({name,displayName:value.split(":").pop()});localStorage.setItem("td-tv-symbols",JSON.stringify(items));input.value="";renderTradingViewWatch()};
+
+function setupDashboard(){
+  $('#overview [data-widget="recent"]')?.classList.add("journal-dashboard-disabled");
+  const hero=$("#overview .hero-card");if(!hero||$("#workspaceCommand"))return;
+  const workspace=document.createElement("section");workspace.id="workspaceCommand";workspace.className="workspace-command";
+  workspace.innerHTML=`<div class="quick-options panel"><div class="panelhead"><div><span class="section-kicker">DAILY CONTROL</span><h3>${tr("کنترل روزانه","Daily control")}</h3></div></div><div class="quick-action-grid"><button class="quick-action" onclick="openDailyPsychology()"><b>◎</b><span>${tr("ثبت روانشناسی روزانه","Daily psychology")}</span><small>${tr("آمادگی قبل از بازار","Pre-market readiness")}</small></button><button class="quick-action" onclick="openPsychAnalysis(7)"><b>⌁</b><span>${tr("تحلیل رفتاری","Behavior analysis")}</span><small>${tr("هفتگی و ماهانه","Weekly and monthly")}</small></button><button class="quick-action" onclick="showPage('journal')"><b>↗</b><span>${tr("بازکردن ژورنال","Open journal")}</span><small>${tr("معاملات و تصاویر","Trades and screenshots")}</small></button><button class="quick-action" onclick="showPage('imports')"><b>⇩</b><span>${tr("پایگاه داده‌ها","Data hub")}</span><small>${tr("ورود و گزارش‌گیری","Import and reports")}</small></button></div></div><div class="panel dashboard-sessions"><div class="panelhead"><div><h3>${tr("سشن‌های بازار","Market sessions")}</h3><p>${tr("بر اساس ساعت UTC","Based on UTC")}</p></div></div><div id="dashboardSessions" class="session-clock"></div></div><div class="panel tv-watch-panel"><div class="panelhead"><div><h3>TradingView Market Watch</h3><p>${tr("نمادهای انتخابی و داده بازار","Selected symbols and market data")}</p></div><div class="tv-add"><input id="tvSymbolInput" placeholder="OANDA:XAUUSD"><button class="outline" onclick="addTvSymbol()">＋</button></div></div><div id="tvSymbolList" class="tv-symbol-list"></div><div id="tradingViewWatch"></div></div>`;
+  hero.after(workspace);renderTradingViewWatch();
+}
+
+window.openDailyPsychology=()=>formDialog(tr("ثبت روانشناسی روزانه","Daily psychology"),`<form class="form two"><label>${tr("تاریخ","Date")}<input type="date" name="day" value="${new Date().toISOString().slice(0,10)}"></label><label>${tr("حالت ذهنی","Mood")}<select name="mood"><option>Calm</option><option>Focused</option><option>Anxious</option><option>Fear</option><option>FOMO</option><option>Frustrated</option><option>Revenge</option><option>Greed</option><option>Fatigued</option></select></label><label>${tr("تمرکز","Focus")} ۱–۵<input type="range" name="focus" min="1" max="5" value="3"></label><label>${tr("انضباط","Discipline")} ۱–۵<input type="range" name="discipline" min="1" max="5" value="3"></label><label>${tr("خواب","Sleep")} ۱–۵<input type="range" name="sleep" min="1" max="5" value="3"></label><label>${tr("انرژی","Energy")} ۱–۵<input type="range" name="energy" min="1" max="5" value="3"></label><label>${tr("استرس","Stress")} ۱–۵<input type="range" name="stress" min="1" max="5" value="3"></label><label class="full">${tr("یادداشت امروز","Today note")}<textarea name="notes"></textarea></label><button class="primary full">${tr("ثبت و تحلیل","Save and analyze")}</button></form>`,async data=>{await api("/api/review",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});toast(tr("ارزیابی روزانه ذخیره شد","Daily review saved"));await refresh();showPage("discipline")});
+
+window.openPsychAnalysis=async(days=7)=>{
+  const result=await api(`/api/psychology-analysis?days=${days}`),s=result.summary;
+  $("#formDialogTitle").textContent=tr("تحلیل رفتاری هوشمند","Smart behavior analysis");
+  $("#formDialogBody").innerHTML=`<div class="analysis-period"><button onclick="openPsychAnalysis(7)" class="${days===7?'active':''}">${tr("هفتگی","Weekly")}</button><button onclick="openPsychAnalysis(30)" class="${days===30?'active':''}">${tr("ماهانه","Monthly")}</button><button onclick="openPsychAnalysis(90)" class="${days===90?'active':''}">90 ${tr("روز","days")}</button></div><div class="analysis-score-grid">${scoreCard(tr("آمادگی میانگین","Avg readiness"),number(s.average_readiness)+"/5",tr("قبل از معامله","Before trading"))}${scoreCard(tr("استرس میانگین","Avg stress"),number(s.average_stress)+"/5",tr("فشار ذهنی","Mental load"))}${scoreCard(tr("نتیجه دوره","Period P/L"),money(s.pnl),number(s.trades)+" "+tr("معامله","trades"),s.pnl>=0?"pos":"neg")}${scoreCard(tr("نتیجه آمادگی پایین","Low-readiness P/L"),money(s.low_readiness_pnl),tr("ریسک قابل پیشگیری","Avoidable risk"),s.low_readiness_pnl>=0?"pos":"neg")}</div><div class="psych-trend">${result.trend.length?result.trend.map(x=>`<div class="psych-day"><span>${esc(x.day)}</span><i style="height:${Math.max(8,nval(x.readiness)*16)}px"></i><b class="${x.pnl>=0?'pos':'neg'}">${money(x.pnl)}</b><small>${esc(x.mood||'—')}</small></div>`).join(''):empty(tr("هنوز ارزیابی کافی ثبت نشده است.","Not enough reviews yet."))}</div><h3>${tr("پیشنهادهای عملی","Action plan")}</h3><div class="insight-list">${result.advice.map(x=>`<div class="behavior-advice ${x.level}"><div><b>✓ ${tr("انجام بده","Do")}</b><p>${esc(x.do)}</p></div><div><b>× ${tr("انجام نده","Avoid")}</b><p>${esc(x.avoid)}</p></div></div>`).join('')}</div><div class="callout">${result.sample_reliable?tr("نمونه برای تحلیل روند قابل اتکاست.","The sample is sufficient for trend analysis."):tr("برای نتیجه معتبرتر حداقل ۷ روز ارزیابی ثبت کن.","Log at least 7 days for a stronger analysis.")}</div>`;
+  $("#formDialog").classList.add("open");
+};
+
+function compactNewTradeForm(){
+  const form=$("#tradeForm");if(!form)return;
+  for(const name of ["trade_status","emotion_during","emotion_after"]){form.querySelector(`[name="${name}"]`)?.closest("label")?.remove()}
+  const first=form.firstElementChild;if(!form.elements.account_id&&state.accounts?.length){const label=document.createElement("label");label.innerHTML=`${tr("حساب","Account")}<select name="account_id">${state.accounts.map(item=>`<option value="${item.id}" ${item.id===state.activeAccount?'selected':''}>${esc(item.name)}</option>`).join("")}</select>`;form.insertBefore(label,first)}
+  if(!form.elements.open_time){const label=document.createElement("label");label.innerHTML=`${tr("زمان بازشدن","Open time")}<input name="open_time" type="datetime-local">`;form.querySelector('[name="close_time"]')?.closest("label")?.before(label)}
+  if(!form.elements.emotion_before){const label=document.createElement("label");label.innerHTML=`${tr("احساسات","Emotion")}<select name="emotion_before">${groupedOptions(emotionGroups,"")}</select>`;form.querySelector('[name="close_time"]')?.closest("label")?.after(label)}
+  if(!form.elements.execution_grade){const label=document.createElement("label");label.innerHTML=`${tr("کیفیت اجرا","Execution grade")}<select name="execution_grade">${options(["A+","A","B","C","D"],"")}</select>`;form.querySelector('[name="emotion_before"]')?.closest("label")?.after(label)}
+  if(!form.elements.risk_percent){const label=document.createElement("label");label.innerHTML=`${tr("درصد بالانس درگیر","Balance at risk %")}<input name="risk_percent" type="number" step=".01">`;form.querySelector('input[name="entry"]')?.closest("label")?.after(label)}
+  const detail=document.createElement("details");detail.className="more-fields full";detail.innerHTML=`<summary>${tr("اطلاعات بیشتر","More information")} <span>＋</span></summary><div class="form two"></div>`;const bucket=detail.querySelector("div");
+  for(const name of ["entry","exit","risk_percent","emotion_before","open_time","close_time","execution_grade"]){const label=form.querySelector(`[name="${name}"]`)?.closest("label");if(label)bucket.appendChild(label)}
+  const image=document.createElement("label");image.className="full file-field trade-image-picker";image.innerHTML=`<span class="image-picker-icon">＋</span><b>${tr("افزودن عکس‌های معامله","Add trade screenshots")}</b><small>${tr("یک یا چند تصویر PNG، JPG یا WebP","One or more PNG, JPG or WebP images")}</small><input name="screenshots" type="file" accept="image/png,image/jpeg,image/webp" multiple>`;
+  const submit=form.querySelector('button[type="submit"],button.primary.full');form.insertBefore(detail,submit);
+  form.insertBefore(image,submit);image.querySelector("input").addEventListener("change",event=>{const count=event.target.files.length;image.classList.toggle("has-files",count>0);image.querySelector("small").textContent=count?`${number(count)} ${tr("تصویر آمادهٔ آپلود","images ready to upload")}`:tr("یک یا چند تصویر PNG، JPG یا WebP","One or more PNG, JPG or WebP images")});
+  form.onsubmit=async event=>{event.preventDefault();const button=form.querySelector("button.primary.full"),files=[...(form.elements.screenshots?.files||[])],data=Object.fromEntries(new FormData(form));delete data.screenshots;if(button)button.disabled=true;try{for(const field of ["open_time","close_time"])if(data[field])data[field]=new Date(data[field]).toISOString();data.source="manual";data.trade_status="Closed";const saved=await api("/api/trades",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});if(!saved.id)throw new Error(tr("شناسه معامله ساخته نشد","Trade ID was not created"));if(files.length){const upload=new FormData();files.forEach(file=>upload.append("files",file,file.name));const response=await fetch(`/api/upload/${saved.id}`,{method:"POST",body:upload});const result=await response.json();if(!response.ok||!result.files?.length)throw new Error(result.error||tr("آپلود تصویر ناموفق بود","Screenshot upload failed"))}closeModal();toast(files.length?tr("معامله و تصاویر ثبت شدند","Trade and screenshots saved"):tr("معامله ثبت شد","Trade saved"));await refresh()}catch(error){toast(error.message)}finally{if(button)button.disabled=false}};
+}
+const productOpenAdd=window.openAdd;window.openAdd=()=>{productOpenAdd();compactNewTradeForm()};
+const productDetail=window.detail;window.detail=async id=>{await productDetail(id);const box=$("#modal .modalbox");if(!box||box.querySelector(".compact-trade-details"))return;
+  for(const name of ["emotion_during","emotion_after"]){box.querySelector(`[name="${name}"]`)?.closest("label")?.remove()}
+  const trade=state.trades.find(item=>item.id===id);if(trade){const net=nval(trade.profit)+nval(trade.commission)+nval(trade.swap),costs=document.createElement("div");costs.className="trade-cost-strip";costs.innerHTML=`<span>${tr("سود ناخالص","Gross P/L")}<b class="${nval(trade.profit)>=0?'pos':'neg'}">${money(trade.profit)}</b></span><span>${tr("کمیسیون","Commission")}<b class="${nval(trade.commission)>=0?'pos':'neg'}">${money(trade.commission)}</b></span><span>${tr("سواپ","Swap")}<b class="${nval(trade.swap)>=0?'pos':'neg'}">${money(trade.swap)}</b></span><span>${tr("سود خالص","Net P/L")}<b class="${net>=0?'pos':'neg'}">${money(net)}</b></span>`;box.querySelector(".detail-metrics")?.before(costs)}
+  const metricGrid=box.querySelector(".detail-metrics");if(metricGrid&&metricGrid.children.length>4){const extra=document.createElement("details");extra.className="more-fields compact-trade-details";extra.innerHTML=`<summary>${tr("اطلاعات بیشتر معامله","More trade information")} <span>＋</span></summary><div class="detail-metrics"></div>`;const target=extra.querySelector("div");[...metricGrid.children].slice(4).forEach(node=>target.appendChild(node));metricGrid.parentElement.appendChild(extra)}const columns=box.querySelector(":scope > .columns"),review=box.querySelector(":scope > section.panel:last-child");if(columns||review){const extra=document.createElement("details");extra.className="more-fields full-review";extra.innerHTML=`<summary>${tr("جزئیات، تاریخچه و بازبینی","Details, history and review")} <span>＋</span></summary><div></div>`;if(columns)extra.lastElementChild.appendChild(columns);if(review&&review!==metricGrid?.closest("section"))extra.lastElementChild.appendChild(review);box.appendChild(extra)}};
+
+window.deleteChecklist=async id=>{await api(`/api/checklist/${id}`,{method:"DELETE"});toast(tr("قانون حذف شد","Rule removed"));await refresh()};
+async function renderChecklistManagement(){const items=await api("/api/checklist");const host=$("#checklist");if(host)host.innerHTML=items.map(x=>`<label class="metricline checklist-item"><span>□ ${esc(x.title)}</span><span class="checklist-controls"><input type="checkbox"><button class="textbtn danger-text" type="button" onclick="deleteChecklist(${x.id})">×</button></span></label>`).join("")||empty(tr("قانونی ثبت نشده است.","No rules yet."))}
+const productRefresh=window.refresh;window.refresh=async()=>{await productRefresh();await renderChecklistManagement();renderSessionClock()};
+
+const productSessionClock=renderSessionClock;renderSessionClock=()=>{productSessionClock();const source=$("#sessionClock"),target=$("#dashboardSessions");if(source&&target)target.innerHTML=source.innerHTML};
+setupProductNavigation();setupMobileNavigation();setupBrand();setupDashboard();applyPreferences();renderSessionClock();setTimeout(renderChecklistManagement,800);
+
+/* Intelligent screenshot import (client-side OCR keeps images local). */
+function loadTesseract(){return new Promise((resolve,reject)=>{if(window.Tesseract)return resolve(window.Tesseract);const script=document.createElement("script");script.src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";script.onload=()=>resolve(window.Tesseract);script.onerror=()=>reject(new Error(tr("بارگذاری موتور OCR ناموفق بود","Could not load OCR engine")));document.head.appendChild(script)})}
+function ocrTextToCsv(text){
+  const lines=text.replace(/\r/g,"").split("\n").map(x=>x.trim()).filter(Boolean),rows=[],seen=new Set();
+  for(let index=0;index<lines.length;index++){const block=lines.slice(index,Math.min(lines.length,index+5)).join(" "),side=(block.match(/\b(BUY|SELL)\b/i)||[])[1],symbol=(block.match(/\b(XAUUSD|XAGUSD|BTCUSD|ETHUSD|EURUSD|GBPUSD|USDJPY|US30(?:CASH)?|NAS100|[A-Z]{6})\b/i)||[])[1];if(!side||!symbol)continue;const ticket=(block.match(/#?\b(\d{6,12})\b/)||[])[1]||("OCR-"+(index+1)),time=(block.match(/20\d{2}[./-]\d{2}[./-]\d{2}\s+\d{2}:\d{2}(?::\d{2})?/)||[])[0]||"",numbers=(block.match(/[+-]?\d+(?:[.,]\d+)?/g)||[]).map(x=>Number(x.replace(",","."))).filter(Number.isFinite),profit=numbers.length?numbers.at(-1):0,volume=numbers.find(x=>x>0&&x<=100)||0,key=ticket+symbol+side;if(seen.has(key))continue;seen.add(key);rows.push([ticket,symbol.toUpperCase(),side.toUpperCase(),volume,time,profit])}
+  return ["Ticket,Symbol,Side,Volume,Close Time,Profit"].concat(rows.map(row=>row.map(value=>String(value).replace(/,/g," ")).join(","))).join("\n")
+}
+function setupSmartImport(){
+  const input=$("#importFile"),form=$("#importForm");if(!input||!form)return;input.accept=".csv,.txt,.xlsx,.html,.htm,.pdf,image/png,image/jpeg,image/webp";const hint=$("#dropzone small");if(hint)hint.textContent="CSV · XLSX · HTML · TXT · PDF · PNG/JPG (OCR)";const original=form.onsubmit;
+  form.onsubmit=async event=>{const file=input.files[0];if(!file||!file.type.startsWith("image/"))return original.call(form,event);event.preventDefault();const preview=$("#importPreview");preview.innerHTML='<div class="insight">'+tr("در حال خواندن تصویر و تشخیص معاملات…","Reading screenshot and detecting trades…")+"</div>";try{const engine=await loadTesseract(),result=await engine.recognize(file,"eng",{logger:status=>{if(status.status==="recognizing text")preview.textContent="OCR "+Math.round(status.progress*100)+"%"}}),csvText=ocrTextToCsv(result.data.text),detected=csvText.trim().split("\n").length-1;if(!detected)throw new Error(tr("معامله قابل‌اعتمادی در تصویر پیدا نشد؛ تصویر واضح‌تر یا گزارش HTML/XLSX استفاده کن.","No reliable trade was detected; use a clearer image or HTML/XLSX report."));state.importFile=new File([csvText],file.name.replace(/\.[^.]+$/,"")+"_ocr.csv",{type:"text/csv"});const data=new FormData();data.append("file",state.importFile);const response=await api("/api/imports/preview",{method:"POST",body:data});preview.innerHTML=previewMarkup(response)+'<div class="callout">'+tr("OCR آزمایشی است؛ قبل از تأیید، نماد و سود معاملات را بررسی کن.","OCR is probabilistic; verify symbols and P/L before confirming.")+"</div>";$("#commitImport")?.addEventListener("click",commitImport)}catch(error){preview.innerHTML='<div class="insight high">'+esc(error.message)+"</div>"}};
+}
+setupSmartImport();
+
+/* 100 bilingual trading reminders, shuffled without immediate repetition. */
+const tradingQuotes=[
+["سرمایه را حفظ کن؛ فرصت بعدی همیشه می‌رسد.","Protect capital; another opportunity always arrives."],
+["یک معامله خوب، معامله‌ای است که طبق پلن اجرا شده باشد.","A good trade is one executed according to plan."],
+["بازار به تو بدهکار نیست.","The market owes you nothing."],
+["قبل از ورود، محل خروج را مشخص کن.","Define the exit before entering."],
+["ریسک کوچک، عمر معاملاتی بلند می‌سازد.","Small risk builds a long trading career."],
+["صبر هم یک پوزیشن است.","Patience is also a position."],
+["نداشتن معامله بهتر از معامله بی‌کیفیت است.","No trade is better than a poor trade."],
+["فرآیند را کنترل کن؛ نتیجه را بازار تعیین می‌کند.","Control the process; the market decides the outcome."],
+["بعد از زیان، حجم را افزایش نده.","Never increase size after a loss."],
+["سود خوب از تصمیم خوب می‌آید، نه هیجان زیاد.","Good profits come from good decisions, not high emotion."],
+["یک ستاپ واضح به توضیح پیچیده نیاز ندارد.","A clear setup does not need a complicated explanation."],
+["حد ضرر هزینه کسب‌وکار توست.","A stop loss is a cost of doing business."],
+["به جای پیش‌بینی، به قیمت واکنش نشان بده.","React to price instead of predicting it."],
+["ثبات از هیجان ارزشمندتر است.","Consistency is more valuable than excitement."],
+["کیفیت اجرا مهم‌تر از تعداد معاملات است.","Execution quality matters more than trade count."],
+["اگر ریسک را نمی‌فهمی، وارد نشو.","If you do not understand the risk, do not enter."],
+["بازار همیشه هست؛ سرمایه شاید نباشد.","The market will remain; your capital might not."],
+["زیان کوچک را به زیان بزرگ تبدیل نکن.","Do not turn a small loss into a large one."],
+["سود را مجبور نکن؛ اجازه بده شکل بگیرد.","Do not force profit; let it develop."],
+["قانونی که ثبت نشده، به‌راحتی شکسته می‌شود.","A rule not written down is easily broken."],
+["هر ورود باید یک دلیل قابل‌اندازه‌گیری داشته باشد.","Every entry needs a measurable reason."],
+["خستگی یک سیگنال توقف است.","Fatigue is a stop signal."],
+["فومو دلیل ورود نیست.","FOMO is not an entry signal."],
+["انتقام از بازار فقط به حساب تو آسیب می‌زند.","Revenge trading only damages your account."],
+["بهترین معامله ممکن است معامله‌ای باشد که نگرفتی.","Your best trade may be the one you skipped."],
+["اول بقا، بعد رشد.","Survival first, growth second."],
+["حجم باید از ریسک بیاید، نه از اعتمادبه‌نفس.","Position size should come from risk, not confidence."],
+["یک روز بد، مجوز شکستن پلن نیست.","A bad day is not permission to break the plan."],
+["بردهای متوالی تضمین معامله بعدی نیستند.","A winning streak does not guarantee the next trade."],
+["بازبینی صادقانه، مزیت معاملاتی می‌سازد.","Honest review creates trading edge."],
+["قبل از بازار، سناریو بنویس.","Write scenarios before the market opens."],
+["در زمان خبر، اسپرد و رفتار قیمت تغییر می‌کند.","Spreads and price behavior change around news."],
+["به یک کندل اجازه نده پلنت را عوض کند.","Do not let one candle rewrite your plan."],
+["ورود دیرهنگام معمولاً ریسک بدتری دارد.","Late entries usually carry worse risk."],
+["برای جبران، معامله نکن.","Do not trade to make money back."],
+["اگر شک داری، حجم را کم کن یا کنار بایست.","When uncertain, reduce size or stand aside."],
+["سود تحقق‌نیافته هنوز سود قطعی نیست.","Unrealized profit is not secured profit."],
+["به حد ضرری که تعیین کردی احترام بگذار.","Respect the stop you defined."],
+["پلن ساده‌ای که اجرا شود از پلن پیچیده بهتر است.","A simple executed plan beats a complex ignored one."],
+["بازارهای خنثی به صبر بیشتری نیاز دارند.","Range-bound markets demand more patience."],
+["روند دوست توست تا زمانی که ساختار تغییر کند.","The trend is your friend until structure changes."],
+["هر شکست، شکست معتبر نیست.","Not every breakout is valid."],
+["تأیید قیمت از حدس تو مهم‌تر است.","Price confirmation matters more than your guess."],
+["معامله را با امید مدیریت نکن.","Do not manage a trade with hope."],
+["ضرر بخشی از بازی احتمالات است.","Losses are part of the probability game."],
+["یک معامله هویت تو را تعریف نمی‌کند.","One trade does not define you."],
+["آرامش قبل از ورود یک مزیت است.","Calm before entry is an edge."],
+["بعد از سه تصمیم ضعیف، توقف کن.","Pause after three poor decisions."],
+["ژورنال، حافظه دقیق معامله‌گر است.","A journal is a trader's accurate memory."],
+["چیزی را که اندازه نمی‌گیری، نمی‌توانی بهتر کنی.","You cannot improve what you do not measure."],
+["ریسک ثابت، مقایسه عملکرد را واقعی می‌کند.","Consistent risk makes performance comparable."],
+["سود بزرگ نباید یک خطای بد را توجیه کند.","A large win must not justify a bad mistake."],
+["زیان طبق پلن می‌تواند معامله خوبی باشد.","A planned loss can still be a good trade."],
+["سود خارج از پلن می‌تواند تصمیم بدی باشد.","An unplanned win can still be a bad decision."],
+["اول ساختار، بعد نقطه ورود.","Structure first, entry second."],
+["حد سود را بر اساس منطق بازار تعیین کن.","Set targets using market logic."],
+["در بازار کم‌حجم، انتظار حرکت تمیز نداشته باش.","Do not expect clean moves in thin markets."],
+["هم‌زمان چند فرضیه متناقض را معامله نکن.","Do not trade multiple conflicting hypotheses."],
+["به داده بیشتر از احساس اعتماد کن.","Trust data more than emotion."],
+["اگر پلن تغییر کرد، دلیلش را ثبت کن.","If the plan changes, document why."],
+["معامله‌گری مسابقه سرعت نیست.","Trading is not a speed contest."],
+["فرصت از دست‌رفته زیان نیست.","A missed opportunity is not a loss."],
+["در اوج هیجان تصمیم تازه نگیر.","Do not make new decisions at peak emotion."],
+["پس از سود بزرگ، همان ریسک قبلی را حفظ کن.","Keep the same risk after a large win."],
+["پس از ضرر بزرگ، اول ذهن را بازتنظیم کن.","Reset your mind after a large loss."],
+["ورود خوب بدون مدیریت خوب کافی نیست.","A good entry is not enough without good management."],
+["نقدشوندگی را قبل از حجم بررسی کن.","Check liquidity before choosing size."],
+["به همبستگی پوزیشن‌ها توجه کن.","Account for correlation between positions."],
+["ریسک پنهان چند معامله مشابه را جمع بزن.","Add up the hidden risk of similar trades."],
+["نتیجه کوتاه‌مدت، کیفیت سیستم را ثابت نمی‌کند.","Short-term results do not prove system quality."],
+["برای ارزیابی، نمونه کافی جمع کن.","Collect a sufficient sample before judging."],
+["ستاپ ضعیف با حجم بیشتر بهتر نمی‌شود.","More size cannot improve a weak setup."],
+["بهترین ساعت خودت را با داده پیدا کن.","Use data to find your best trading hours."],
+["شرایط بازار را با استراتژی هماهنگ کن.","Match the strategy to market conditions."],
+["وقتی شرایط عوض شد، تعصب را رها کن.","Drop your bias when conditions change."],
+["نقطه سربه‌سر همیشه تصمیم بدون ریسک نیست.","Moving to breakeven is not always risk-free."],
+["خروج زودهنگام را مثل ورود بد بررسی کن.","Review premature exits like poor entries."],
+["به معامله برنده فضای تنفس بده.","Give a winning trade room to breathe."],
+["معامله باز را لحظه‌به‌لحظه قضاوت نکن.","Do not judge an open trade tick by tick."],
+["هزینه کمیسیون را در مزیت سیستم حساب کن.","Include commission in your system edge."],
+["اسلیپیج بخشی از اجرای واقعی است.","Slippage is part of real execution."],
+["بازده خالص مهم‌تر از سود ناخالص است.","Net return matters more than gross profit."],
+["درصد برد بدون نسبت سود به زیان کامل نیست.","Win rate is incomplete without payoff ratio."],
+["افت سرمایه را قبل از وقوع بپذیر.","Accept drawdown before it occurs."],
+["سقف زیان روزانه از تصمیم‌های احساسی جلوگیری می‌کند.","A daily loss limit prevents emotional decisions."],
+["پس از رسیدن به سقف زیان، پلتفرم را ببند.","Close the platform after hitting the loss limit."],
+["برای هر سشن هدف فرایندی داشته باش.","Set a process goal for every session."],
+["مقایسه خودت با دیگران نویز ایجاد می‌کند.","Comparing yourself with others creates noise."],
+["سرمایه ذهنی را مثل سرمایه مالی حفظ کن.","Protect mental capital like financial capital."],
+["خواب ضعیف، کیفیت تصمیم را پایین می‌آورد.","Poor sleep lowers decision quality."],
+["تمرکز محدود است؛ آن را خرج ستاپ‌های برتر کن.","Focus is limited; spend it on your best setups."],
+["قبل از کلیک، یک بار دیگر ریسک را بخوان.","Read the risk once more before clicking."],
+["چک‌لیست برای روزهای سخت ساخته شده است.","Checklists are built for difficult days."],
+["قانون توقف، بخشی از استراتژی است.","A stop rule is part of the strategy."],
+["حرکت سریع الزاماً فرصت خوب نیست.","A fast move is not automatically a good opportunity."],
+["دنبال قیمت ندو؛ منتظر ناحیه خودت بمان.","Do not chase price; wait for your area."],
+["ورود مجدد باید دلیل تازه داشته باشد.","A re-entry needs a fresh reason."],
+["هر روز برای معامله مناسب نیست.","Not every day is suitable for trading."],
+["حفظ انضباط، سود مرکب واقعی می‌سازد.","Maintaining discipline creates true compounding."],
+["مزیت کوچک با اجرای مداوم قدرتمند می‌شود.","A small edge becomes powerful through consistency."]
+];
+let quoteDeck=[],quoteTimer;
+function renderHeroQuote(reset=false){const host=$("#heroQuote");if(!host)return;if(reset||!quoteDeck.length){quoteDeck=[...Array(tradingQuotes.length).keys()];for(let i=quoteDeck.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[quoteDeck[i],quoteDeck[j]]=[quoteDeck[j],quoteDeck[i]]}}const quote=tradingQuotes[quoteDeck.pop()];host.classList.remove("quote-in");requestAnimationFrame(()=>{host.textContent=state.lang==="fa"?quote[0]:quote[1];host.classList.add("quote-in")})}
+function setupTradingQuotes(){const hero=$("#overview .hero-card>div");if(!hero||$("#heroQuote"))return;const date=$("#welcomeDate");date?.classList.add("hero-date");const quote=document.createElement("p");quote.id="heroQuote";quote.className="hero-quote";hero.insertBefore(quote,date);renderHeroQuote(true);clearInterval(quoteTimer);quoteTimer=setInterval(renderHeroQuote,9000)}
+setupTradingQuotes();
+
+/* Complete language pass for legacy static labels and dynamically inserted UI. */
+const fullTranslations=new Map(Object.entries({
+  "میزکار":"Workspace","ژورنال معاملات":"Trade journal","مرکز تحلیل":"Analytics","تقویم معاملاتی":"Trading calendar","رفتار و روان‌شناسی":"Psychology","روانشناسی":"Psychology","حساب‌ها و چالش‌ها":"Accounts & challenges","یادداشت حرفه‌ای":"Professional notes","ابزارهای روزانه":"Daily tools","مرکز ورود اطلاعات":"Data hub","پایگاه داده‌ها":"Data hub","برنامه و هدف":"Plans & goals","تنظیمات":"Settings","بک‌تست و ری‌پلی":"Backtest & Replay","ابزارها":"Tools","معامله جدید":"New trade","خلاصه عملکرد":"Performance summary","آخرین معاملات":"Recent trades","همه معاملات":"All trades","فیلترها":"Filters","جستجو":"Search","نماد":"Symbol","همه":"All","خرید":"Buy","فروش":"Sell","از تاریخ":"From","تا تاریخ":"To","اعمال فیلتر":"Apply filters","پاک کردن":"Clear","خروجی گزارش":"Export report","ورود اطلاعات":"Import data","افزودن":"Add","ذخیره":"Save","حذف":"Delete","بستن":"Close","اطلاعات بیشتر":"More information","ثبت روانشناسی روزانه":"Daily psychology","تحلیل رفتاری":"Behavior analysis","جلسه‌های بازار":"Market sessions","سشن‌های بازار":"Market sessions","چک‌لیست قبل از معامله":"Pre-trade checklist","سود خالص":"Net P/L","نرخ برد":"Win rate","ضریب سود":"Profit factor","امید ریاضی":"Expectancy","افت سرمایه":"Drawdown","پایبندی به پلن":"Plan adherence","تنظیمات ظاهری":"Appearance","زبان":"Language","تم":"Theme","روشن":"Light","تاریک":"Dark","تاریخ":"Date","توضیحات":"Notes","ثبت":"Save","نام حساب":"Account name","بروکر":"Broker","بالانس":"Balance","کمیسیون":"Commission","سواپ":"Swap","سود":"Profit","زیان":"Loss","وضعیت":"Status","فعال":"Active","آرشیو":"Archive","گزارش‌ها":"Reports","فایل را انتخاب کنید":"Choose a file","پیش‌نمایش":"Preview","تأیید ورود":"Confirm import"
+}));
+Object.entries({
+  "فضای کاری":"WORKSPACE","بینش":"INSIGHTS","مدیریت":"MANAGEMENT","حساب اصلی":"Main account","همه حساب‌ها":"All accounts","بازارها":"Markets","ساده":"Simple","پیشرفته":"Advanced","حرفه‌ای":"Professional","شخصی‌سازی داشبورد":"Customize dashboard","مرور معاملات ←":"Review trades →","کنترل روزانه":"Daily control","آمادگی قبل از بازار":"Pre-market readiness","هفتگی و ماهانه":"Weekly and monthly","بازکردن ژورنال":"Open journal","معاملات و تصاویر":"Trades and screenshots","ورود و گزارش‌گیری":"Import and reporting","بر اساس ساعت UTC":"Based on UTC","نمادهای انتخابی و داده بازار":"Selected symbols and market data","منحنی سرمایه":"Equity curve","روند سود و زیان تحقق‌یافته":"Realized performance over time","کیفیت فرآیند":"Process quality","مستقل از نتیجه مالی":"Independent of P/L","معاملات اخیر":"Recent trades","مرور سریع موقعیت و نتیجه":"Quick review of position and result","مشاهده همه ←":"View all →","هدف، افت و محدودیت روزانه":"Target, drawdown and daily limits","مدیریت ←":"Manage →","هر معامله یک پرونده کامل و قابل جست‌وجو":"A complete, searchable record for every trade","ثبت روز بدون معامله":"Log a no-trade day","همه ستاپ‌ها":"All setups","نشان‌شده":"Bookmarked","سطل زباله":"Trash","مرکز تحلیل حرفه‌ای":"Professional analytics","عملکرد، اجرا، زمان، روان‌شناسی و ریسک را جدا از هم بررسی کن.":"Analyze performance, execution, timing, psychology and risk separately.","عملکرد":"Performance","کیفیت اجرا":"Execution quality","زمان و سشن":"Timing & sessions","ریسک و بقا":"Risk & survival","سناریو و Edge":"Scenarios & edge","رتبه‌بندی ستاپ‌ها":"Setup ranking","عملکرد نمادها":"Symbol performance","عملکرد سشن‌ها":"Session performance","عملکرد تایم‌فریم‌ها":"Timeframe performance","روان‌شناسی":"Psychology","احساس و نتیجه":"Emotion & outcome","هزینه اشتباهات":"Cost of mistakes","نشانه‌های رفتاری":"Behavioral signals","تقویم معاملاتی":"Trading calendar","نتیجه، تراکم و روزهای استراحت را کنار هم ببین.":"See results, activity and rest days together.","روزهای بدون معامله":"No-trade days","ارزیابی روزانه":"Daily review","حالت ذهنی":"Mood","تمرکز ۱–۵":"Focus 1–5","انضباط ۱–۵":"Discipline 1–5","خواب ۱–۵":"Sleep 1–5","انرژی ۱–۵":"Energy 1–5","استرس ۱–۵":"Stress 1–5","بازنگری":"Review","درس امروز":"Today's lesson","ذخیره ارزیابی":"Save review","قوانینی که باید قبل از ورود تیک بخورند":"Rules to confirm before entry","روند آمادگی":"Readiness trend","حساب‌ها و چالش‌ها":"Accounts & challenges","حساب جدید":"New account","مقایسه حساب‌ها":"Account comparison","بازده، نرخ برد و ریسک":"Return, win rate and risk","ایده، قانون، Lesson و بررسی هفتگی را در یک دفتر مستقل نگه دار.":"Keep ideas, rules, lessons and weekly reviews in one notebook.","یادداشت":"Note","جست‌وجوی یادداشت…":"Search notes…","عنوان یادداشت":"Note title","سنجاق":"Pin","ذخیره یادداشت":"Save note","شروع ضبط":"Start recording","گزارش‌گیری و خروجی":"Reports & export","خروجی کامل داده و گزارش امن برای مربی":"Complete data export and a secure coach report","آپلود گزارش":"Upload report","فایل گزارش را انتخاب یا اینجا رها کن":"Choose a report or drop it here","بررسی هوشمند فایل":"Analyze file","پیش‌نمایش امن":"Safe preview","هیچ معامله‌ای بدون تأیید ثبت نمی‌شود.":"No trade is saved without confirmation.","تاریخچه Import":"Import history","قابل بازگشت و دارای گزارش خطا":"Reversible with error reporting","پلن و اهداف":"Plans & goals","قوانین را قبل از نتیجه تعریف کن.":"Define rules before outcomes.","اهداف قابل‌اندازه‌گیری":"Measurable goals","افزودن هدف":"Add goal","اتصال MT5":"MT5 connection","همگام‌سازی MT5":"Sync MT5","سطح فضای کاری":"Workspace level","ظاهر":"Appearance","تغییر پوسته":"Change theme","نصب اپ روی دستگاه":"Install app","اطلاعات بیشتر معامله":"More trade information","جزئیات، تاریخچه و بازبینی":"Details, history and review","خلاصه خودکار عملکرد":"Automatic performance summary","تصاویر M5 و H1":"M5 & H1 screenshots","اجرای دقیق و ساختار بازار":"Execution and market structure","افزودن تصویر":"Add image","جزئیات معامله":"Trade details","تاریخچه فعالیت":"Activity history","یادداشت جدید":"New note","ثبت در تاریخچه":"Add to history","بازبینی حرفه‌ای":"Professional review","دلیل ورود":"Entry rationale","دلیل خروج":"Exit rationale","درس معامله":"Trade lesson","ذخیره بازبینی":"Save review","درصد بالانس درگیر":"Balance at risk %","زمان بازشدن":"Open time","زمان بسته‌شدن":"Close time","احساسات":"Emotion","جهت":"Side","حجم":"Volume","حساب":"Account","حد ضرر":"Stop loss","حد سود":"Take profit","ذخیره معامله":"Save trade","اضافه‌کردن عکس":"Add screenshots","عکس‌های معامله":"Trade screenshots"
+}).forEach(([fa,en])=>fullTranslations.set(fa,en));
+const placeholderTranslations=new Map(Object.entries({"نماد، ستاپ، توضیح یا تیکت…":"Symbol, setup, notes or ticket…","جست‌وجوی یادداشت…":"Search notes…","عنوان یادداشت":"Note title","مشاهده، فرضیه، شواهد و اقدام بعدی…":"Observation, hypothesis, evidence and next action…","مثلاً خبر پرریسک در ۳۰ دقیقه آینده نیست":"e.g. No high-impact news in the next 30 minutes"}));
+const reverseTranslations=new Map([...fullTranslations].map(([fa,en])=>[en,fa]));
+function applyFullLanguage(){
+  document.documentElement.lang=state.lang;document.documentElement.dir=state.lang==="fa"?"rtl":"ltr";
+  const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{acceptNode:node=>/^(SCRIPT|STYLE|TEXTAREA)$/.test(node.parentElement?.tagName||"")?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT});
+  while(walker.nextNode()){const node=walker.currentNode,raw=node.nodeValue,trimmed=raw.trim();if(!trimmed)continue;if(node._faOriginal===undefined)node._faOriginal=state.lang==="en"?(reverseTranslations.get(trimmed)||trimmed):trimmed;const fa=node._faOriginal,en=fullTranslations.get(fa);if(state.lang==="en"&&en)node.nodeValue=raw.replace(trimmed,en);else if(state.lang==="fa"&&trimmed!==fa)node.nodeValue=raw.replace(trimmed,fa)}
+  document.querySelectorAll("[data-fa][data-en]").forEach(node=>{node.textContent=state.lang==="fa"?node.dataset.fa:node.dataset.en});
+  document.querySelectorAll("[placeholder]").forEach(node=>{if(node._faPlaceholder===undefined)node._faPlaceholder=node.placeholder;const translated=placeholderTranslations.get(node._faPlaceholder);node.placeholder=state.lang==="en"&&translated?translated:node._faPlaceholder});
+  const dateNode=$("#welcomeDate");if(dateNode)dateNode.textContent=new Date().toLocaleDateString(state.lang==="fa"?"fa-IR":"en-US",{weekday:"long",year:"numeric",month:"long",day:"numeric"});
+  renderHeroQuote(true);
+}
+const languagePreferences=applyPreferences;applyPreferences=()=>{languagePreferences();applyFullLanguage()};
+const languageRefresh=window.refresh;window.refresh=async()=>{await languageRefresh();applyFullLanguage()};
+$("#theme")?.addEventListener("click",()=>setTimeout(renderTradingViewWatch,20));
+applyFullLanguage();

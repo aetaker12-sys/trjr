@@ -209,6 +209,26 @@ def init():
         default_account=c.execute("SELECT id FROM accounts ORDER BY is_default DESC,id LIMIT 1").fetchone()
         if default_account:
             c.execute("UPDATE trades SET account_id=? WHERE account_id IS NULL",(default_account[0],))
+        # A position can close through multiple deals. Older builds keyed only by the
+        # closing deal ticket and could therefore duplicate a partially closed position.
+        # Consolidate those rows before enforcing position-level uniqueness.
+        duplicate_positions=c.execute("""SELECT position_id FROM trades
+          WHERE source='MT5' AND COALESCE(position_id,'')<>''
+          GROUP BY position_id HAVING COUNT(*)>1""").fetchall()
+        auto_fields=("symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp",
+          "profit","commission","swap","balance_before","balance_after","risk_amount","risk_percent","margin_used",
+          "rr_planned","duration_minutes","mfe","mae")
+        for duplicate in duplicate_positions:
+            rows=c.execute("SELECT * FROM trades WHERE source='MT5' AND position_id=? ORDER BY id",(duplicate[0],)).fetchall()
+            keeper=rows[0]; donor=max(rows,key=lambda row: (bool(row["balance_before"] or row["balance_after"]),row["id"]))
+            c.execute(f"UPDATE trades SET {','.join(f'{field}=?' for field in auto_fields)} WHERE id=?",
+              [donor[field] for field in auto_fields]+[keeper["id"]])
+            for extra in rows[1:]:
+                c.execute("UPDATE trade_screenshots SET trade_id=? WHERE trade_id=?",(keeper["id"],extra["id"]))
+                c.execute("UPDATE trade_events SET trade_id=? WHERE trade_id=?",(keeper["id"],extra["id"]))
+                c.execute("UPDATE voice_notes SET trade_id=? WHERE trade_id=?",(keeper["id"],extra["id"]))
+                c.execute("DELETE FROM trades WHERE id=?",(extra["id"],))
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_mt5_position_unique ON trades(position_id) WHERE source='MT5' AND COALESCE(position_id,'')<>''")
 init()
 def rowdict(r): return dict(r)
 
@@ -367,7 +387,9 @@ def mt5_sync():
                 for d in reader:
                     ticket=(d.get("ticket") or "").strip(); symbol=(d.get("symbol") or "").strip()
                     if not ticket or not symbol: skipped+=1; continue
-                    exists=c.execute("SELECT id FROM trades WHERE ticket=?",(ticket,)).fetchone()
+                    position_id=(d.get("position_id") or "").strip()
+                    exists=(c.execute("SELECT id FROM trades WHERE source='MT5' AND position_id=?",(position_id,)).fetchone() if position_id else None)
+                    if not exists: exists=c.execute("SELECT id FROM trades WHERE ticket=?",(ticket,)).fetchone()
                     if not exists:
                         fields=["ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","balance_before","balance_after","risk_amount","risk_percent","margin_used","rr_planned","duration_minutes","mfe","mae","setup","session","source","trade_status"]
                         vals=[ticket,d.get("position_id"),symbol,d.get("timeframe") or "",d.get("side"),d.get("volume") or 0,d.get("open_time"),d.get("close_time"),d.get("entry") or 0,d.get("exit") or 0,d.get("sl") or 0,d.get("tp") or 0,d.get("profit") or 0,d.get("commission") or 0,d.get("swap") or 0,d.get("balance_before") or 0,d.get("balance_after") or 0,d.get("risk_amount") or 0,d.get("risk_percent") or 0,d.get("margin_used") or 0,d.get("rr_planned") or 0,d.get("duration_minutes") or 0,d.get("mfe") or 0,d.get("mae") or 0,"","", "MT5", "Closed"]
@@ -376,8 +398,7 @@ def mt5_sync():
                         record_event(c,trade_id,"import","Imported automatically from MT5",{"position_id":d.get("position_id"),"symbol":symbol})
                     else:
                         trade_id=exists[0]
-                        if (d.get("timeframe") or "").strip(): c.execute("UPDATE trades SET timeframe=? WHERE id=? AND COALESCE(timeframe, '')=''",(d.get("timeframe"),trade_id))
-                        automatic_fields=("balance_before","balance_after","risk_amount","risk_percent","margin_used","rr_planned","duration_minutes","mfe","mae")
+                        automatic_fields=("ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","balance_before","balance_after","risk_amount","risk_percent","margin_used","rr_planned","duration_minutes","mfe","mae")
                         automatic_values=[]; automatic_sets=[]
                         for field in automatic_fields:
                             value=(d.get(field) or "").strip()
@@ -556,6 +577,39 @@ def parse_pdf_rows(raw):
     if not rows: warnings.append("This PDF contains summary charts but no reliable position rows. Use the MT5 HTML/XLSX report for exact trades.")
     return rows,warnings,{"pages":len(reader.pages),"text_length":len(text)}
 
+def parse_mt5_positions(grid):
+    """Read the canonical Positions section from MT5 desktop HTML/XLSX reports.
+    Position rows already aggregate partial closes and include commission and swap,
+    so they are the authoritative source for journal-level performance."""
+    start=None; account_name=""; broker=""; report_net=None
+    for index,row in enumerate(grid):
+        first=normalized_header(row[0] if row else "").rstrip(":")
+        if first=="name" and len(row)>1: account_name=next((str(x).strip() for x in row[1:] if str(x).strip()),"")
+        elif first=="company" and len(row)>1: broker=next((str(x).strip() for x in row[1:] if str(x).strip()),"")
+        elif first=="positions": start=index+2
+        elif first=="total net profit" and len(row)>1:
+            # Meta's XLSX export often leaves styled empty cells between the
+            # label and value, while HTML puts the value in the next cell.
+            report_net=to_float(next((value for value in row[1:] if str(value).strip()),0))
+    if start is None: return [],{}
+    result=[]
+    for row in grid[start:]:
+        if not row: continue
+        marker=normalized_header(row[0])
+        if marker in ("orders","deals","results"): break
+        values=["" if value is None else str(value).strip() for value in row]
+        offset=1 if len(values)>4 and not values[4] else 0
+        if len(values)<13+offset: continue
+        side=values[3].upper()
+        if not values[1] or not values[2] or side not in ("BUY","SELL"): continue
+        result.append({
+          "position_id":values[1],"ticket":values[1],"symbol":values[2],"side":side,
+          "volume":values[4+offset],"open_time":values[0],"entry":values[5+offset],
+          "sl":values[6+offset],"tp":values[7+offset],"close_time":values[8+offset],
+          "exit":values[9+offset],"commission":values[10+offset],"swap":values[11+offset],
+          "profit":values[12+offset],"account_name":account_name,"broker":broker,"__source":"MT5 Report"})
+    return result,{"report_net":report_net,"positions":len(result),"account_name":account_name,"broker":broker}
+
 def parse_import_file(filename,raw):
     ext=Path(filename).suffix.lower(); warnings=[]; metadata={"format":ext.lstrip(".")}
     if ext in (".csv",".txt"):
@@ -574,12 +628,24 @@ def parse_import_file(filename,raw):
         rows=[]
         for sheet in book.worksheets:
             grid=[["" if v is None else str(v) for v in row] for row in sheet.iter_rows(values_only=True)]
+            mt5_rows,mt5_meta=parse_mt5_positions(grid)
+            if mt5_rows:
+                rows=mt5_rows; metadata.update(mt5_meta); metadata["sheet"]=sheet.title; metadata["detected_as"]="mt5_report"; break
             candidate=rows_from_grid(grid)
             if len(candidate)>len(rows): rows=candidate; metadata["sheet"]=sheet.title
     elif ext in (".htm",".html"):
-        parser=TableCollector(); parser.feed(raw.decode("utf-8",errors="replace"))
-        candidates=[rows_from_grid(table) for table in parser.tables]
-        rows=max(candidates,key=len,default=[])
+        text=None
+        for encoding in ("utf-8-sig","utf-16","cp1252","cp1256"):
+            try: text=raw.decode(encoding); break
+            except UnicodeDecodeError: pass
+        parser=TableCollector(); parser.feed(text or raw.decode("utf-8",errors="replace"))
+        mt5_candidates=[parse_mt5_positions(table) for table in parser.tables]
+        mt5_rows,mt5_meta=max(mt5_candidates,key=lambda item:len(item[0]),default=([],{}))
+        if mt5_rows:
+            rows=mt5_rows; metadata.update(mt5_meta); metadata["detected_as"]="mt5_report"
+        else:
+            candidates=[rows_from_grid(table) for table in parser.tables]
+            rows=max(candidates,key=len,default=[])
     elif ext==".pdf":
         return parse_pdf_rows(raw)
     else: raise ValueError("Supported files: CSV, XLSX, HTML, TXT and PDF")
@@ -603,7 +669,7 @@ def normalized_import_trade(row,index,file_hash):
       "volume":to_float(d.get("volume")),"open_time":open_time,"close_time":close_time,
       "entry":to_float(d.get("entry")),"exit":to_float(d.get("exit")),"sl":to_float(d.get("sl")),"tp":to_float(d.get("tp")),
       "profit":to_float(d.get("profit")),"commission":to_float(d.get("commission")),"swap":to_float(d.get("swap")),
-      "source":"File import","trade_status":"Closed","import_confidence":max(0,confidence),
+      "source":str(row.get("__source") or "File import"),"trade_status":"Closed","import_confidence":max(0,confidence),
       "account_name":str(d.get("account_name") or ""),"broker":str(d.get("broker") or "")
     },None
 
@@ -620,7 +686,7 @@ def preview_import():
         if trade: trades.append(trade)
         else: rejected.append({"row":index+1,"reason":error})
     with conn() as c:
-        duplicate_tickets={t["ticket"] for t in trades if c.execute("SELECT 1 FROM trades WHERE ticket=?",(t["ticket"],)).fetchone()}
+        duplicate_tickets={t["ticket"] for t in trades if c.execute("SELECT 1 FROM trades WHERE ticket=? OR (COALESCE(position_id,'')<>'' AND position_id=?)",(t["ticket"],t["position_id"])).fetchone()}
         already=c.execute("SELECT id,status FROM import_batches WHERE file_hash=?",(digest,)).fetchone()
     return jsonify(ok=True,filename=secure_filename(upload.filename),file_hash=digest,metadata=metadata,
       detected=len(trades),duplicates=len(duplicate_tickets),rejected=len(rejected),warnings=warnings,
@@ -647,7 +713,7 @@ def commit_import():
         batch_id=cur.lastrowid
         fields=["ticket","position_id","symbol","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","source","trade_status","import_confidence","account_name","broker"]
         for trade in trades:
-            if c.execute("SELECT 1 FROM trades WHERE ticket=?",(trade["ticket"],)).fetchone(): duplicates+=1; continue
+            if c.execute("SELECT 1 FROM trades WHERE ticket=? OR (COALESCE(position_id,'')<>'' AND position_id=?)",(trade["ticket"],trade["position_id"])).fetchone(): duplicates+=1; continue
             values=[trade.get(field) for field in fields]
             c.execute(f"INSERT INTO trades({','.join(fields)},import_batch_id,created_at) VALUES({','.join(['?']*len(fields))},?,?)",values+[batch_id,now_iso()])
             tid=c.execute("SELECT last_insert_rowid()").fetchone()[0]
@@ -1098,6 +1164,10 @@ def checklist():
         if request.method=="POST":
             d=request.get_json(force=True); c.execute("INSERT INTO checklist(title) VALUES(?)",(d.get("title","New rule"),)); return jsonify(ok=True)
         return jsonify([rowdict(x) for x in c.execute("SELECT * FROM checklist WHERE active=1")])
+@app.delete("/api/checklist/<int:item_id>")
+def delete_checklist_item(item_id):
+    with conn() as c: c.execute("UPDATE checklist SET active=0 WHERE id=?",(item_id,))
+    return jsonify(ok=True)
 @app.route("/api/review",methods=["GET","POST"])
 def review():
     if request.method=="POST":
@@ -1108,6 +1178,41 @@ def review():
         with conn() as c: c.execute("""INSERT INTO daily_reviews(day,mood,focus,discipline,notes,sleep,energy,stress,readiness,lesson) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(day) DO UPDATE SET mood=excluded.mood,focus=excluded.focus,discipline=excluded.discipline,notes=excluded.notes,sleep=excluded.sleep,energy=excluded.energy,stress=excluded.stress,readiness=excluded.readiness,lesson=excluded.lesson""",(day,d.get("mood"),d.get("focus"),d.get("discipline"),d.get("notes"),d.get("sleep"),d.get("energy"),d.get("stress"),readiness,d.get("lesson")))
         return jsonify(ok=True)
     with conn() as c: return jsonify([rowdict(x) for x in c.execute("SELECT * FROM daily_reviews ORDER BY day DESC")])
+
+@app.get("/api/psychology-analysis")
+def psychology_analysis():
+    period=max(7,min(365,int(request.args.get("days",30))))
+    start=(date.today()-timedelta(days=period-1)).isoformat()
+    with conn() as c:
+        reviews=c.execute("SELECT * FROM daily_reviews WHERE day>=? ORDER BY day",(start,)).fetchall()
+        trades=c.execute("""SELECT substr(COALESCE(close_time,open_time),1,10) day,
+          SUM(profit+commission+swap) pnl,COUNT(*) trades,
+          SUM(CASE WHEN profit+commission+swap>0 THEN 1 ELSE 0 END) wins
+          FROM trades WHERE deleted_at IS NULL AND substr(COALESCE(close_time,open_time),1,10)>=?
+          GROUP BY day""",(start,)).fetchall()
+    by_day={row["day"]:rowdict(row) for row in trades}; trend=[]; moods={}
+    for review_row in reviews:
+        item=rowdict(review_row); performance=by_day.get(item["day"],{})
+        item.update(pnl=round(float(performance.get("pnl") or 0),2),trades=int(performance.get("trades") or 0),wins=int(performance.get("wins") or 0))
+        trend.append(item); mood=item.get("mood") or "Unlogged"
+        bucket=moods.setdefault(mood,{"mood":mood,"days":0,"pnl":0.0,"readiness":0.0,"trades":0})
+        bucket["days"]+=1; bucket["pnl"]+=item["pnl"]; bucket["readiness"]+=float(item.get("readiness") or 0); bucket["trades"]+=item["trades"]
+    mood_rows=[]
+    for item in moods.values():
+        item["pnl"]=round(item["pnl"],2); item["average_readiness"]=round(item.pop("readiness")/item["days"],1); mood_rows.append(item)
+    readiness=[float(x.get("readiness") or 0) for x in trend]; stress=[float(x.get("stress") or 0) for x in trend]
+    total_pnl=round(sum(x["pnl"] for x in trend),2); total_trades=sum(x["trades"] for x in trend)
+    avg_readiness=round(sum(readiness)/len(readiness),1) if readiness else 0
+    avg_stress=round(sum(stress)/len(stress),1) if stress else 0
+    low_days=[x for x in trend if float(x.get("readiness") or 0)<3 and x["trades"]]
+    low_pnl=round(sum(x["pnl"] for x in low_days),2)
+    best=max(mood_rows,key=lambda x:x["pnl"],default=None); worst=min(mood_rows,key=lambda x:x["pnl"],default=None)
+    advice=[]
+    if avg_stress>=4: advice.append({"level":"high","do":"قبل از بازار ۱۰ دقیقه تنفس و سناریونویسی؛ سقف دو معامله.","avoid":"ورود در ۳۰ دقیقه اول سشن و افزایش حجم پس از زیان."})
+    if low_days and low_pnl<0: advice.append({"level":"high","do":"در آمادگی کمتر از ۳ فقط دمو یا نصف ریسک معامله کن.","avoid":"معامله برای جبران حال بد یا خستگی."})
+    if worst and worst["days"]>=2 and worst["pnl"]<0: advice.append({"level":"medium","do":f"حالت {worst['mood']} را تریگر توقف در نظر بگیر و قبل از ورود چک‌لیست را کامل کن.","avoid":"نادیده گرفتن الگوی تکرارشونده احساسی."})
+    if not advice: advice.append({"level":"good","do":"روتین فعلی را حفظ کن و ارزیابی را قبل از اولین معامله ثبت کن.","avoid":"تغییر هم‌زمان چند قانون بدون نمونه کافی."})
+    return jsonify(period=period,summary={"days_logged":len(trend),"trading_days":sum(1 for x in trend if x["trades"]),"average_readiness":avg_readiness,"average_stress":avg_stress,"pnl":total_pnl,"trades":total_trades,"low_readiness_pnl":low_pnl},trend=trend,moods=sorted(mood_rows,key=lambda x:x["pnl"],reverse=True),best_mood=best,worst_mood=worst,advice=advice,sample_reliable=len(trend)>=7)
 @app.route("/api/goals",methods=["GET","POST"])
 def goals():
     with conn() as c:

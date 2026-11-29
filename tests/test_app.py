@@ -156,6 +156,65 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(preview.json["detected"],0)
         self.assertTrue(preview.json["warnings"])
 
+    def test_mt5_utf16_positions_report_preserves_commission_and_net(self):
+        html = """<html><body><table>
+        <tr><td>Name:</td><td>Trader</td></tr><tr><td>Company:</td><td>Broker</td></tr>
+        <tr><td>Positions</td></tr>
+        <tr><th>Time</th><th>Position</th><th>Symbol</th><th>Type</th><th>Volume</th><th>Price</th><th>S/L</th><th>T/P</th><th>Time</th><th>Price</th><th>Commission</th><th>Swap</th><th>Profit</th></tr>
+        <tr><td>2026.11.27 10:00:00</td><td>9001</td><td>XAUUSD</td><td>buy</td><td>0.10</td><td>3500</td><td>3490</td><td>3520</td><td>2026.11.27 11:00:00</td><td>3510</td><td>-2.00</td><td>0.00</td><td>100.00</td></tr>
+        <tr><td>Deals</td></tr><tr><td>Total Net Profit:</td><td>98.00</td></tr>
+        </table></body></html>""".encode("utf-16")
+        rows, warnings, metadata = application.parse_import_file("report.html", html)
+        self.assertEqual(warnings, [])
+        self.assertEqual(metadata["detected_as"], "mt5_report")
+        self.assertEqual(len(rows), 1)
+        trade, error = application.normalized_import_trade(rows[0], 0, "a" * 64)
+        self.assertIsNone(error)
+        self.assertEqual(trade["commission"], -2)
+        self.assertEqual(trade["profit"] + trade["commission"] + trade["swap"], 98)
+
+    def test_commission_is_deducted_in_summary(self):
+        headers = self.basic_header()
+        account = self.client.post("/api/accounts", json={"name": "Commission test"}, headers=headers).json
+        self.client.post("/api/trades", json={
+            "ticket": "commission-net-1", "symbol": "XAUUSD", "side": "BUY",
+            "profit": 100, "commission": -2.5, "swap": -0.5,
+            "account_id": account["id"], "source": "manual"
+        }, headers=headers)
+        summary = self.client.get(f"/api/summary?account_id={account['id']}", headers=headers).json
+        self.assertEqual(summary["net"], 97)
+
+    def test_new_manual_trade_can_upload_screenshot_immediately(self):
+        headers = self.basic_header()
+        created = self.client.post("/api/trades", json={
+            "ticket": "manual-with-shot-1", "symbol": "XAUUSD", "side": "BUY",
+            "profit": 10, "source": "manual"
+        }, headers=headers)
+        self.assertEqual(created.status_code, 200)
+        trade_id = created.json["id"]
+        uploaded = self.client.post(f"/api/upload/{trade_id}", data={
+            "files": (io.BytesIO(b"\x89PNG\r\n\x1a\ntrade-chart"), "entry-chart.png")
+        }, content_type="multipart/form-data", headers=headers)
+        self.assertEqual(uploaded.status_code, 200)
+        self.assertEqual(len(uploaded.json["files"]), 1)
+        shots = self.client.get(f"/api/trades/{trade_id}/screenshots", headers=headers).json
+        self.assertEqual(len(shots), 1)
+
+    def test_checklist_delete_and_psychology_analysis(self):
+        headers = self.basic_header()
+        self.client.post("/api/checklist", json={"title": "Temporary rule"}, headers=headers)
+        items = self.client.get("/api/checklist", headers=headers).json
+        item = next(row for row in items if row["title"] == "Temporary rule")
+        self.assertEqual(self.client.delete(f"/api/checklist/{item['id']}", headers=headers).status_code, 200)
+        self.assertNotIn(item["id"], [row["id"] for row in self.client.get("/api/checklist", headers=headers).json])
+        self.client.post("/api/review", json={
+            "day": "2026-11-29", "mood": "Focused", "focus": 4,
+            "discipline": 5, "sleep": 4, "energy": 4, "stress": 2
+        }, headers=headers)
+        analysis = self.client.get("/api/psychology-analysis?days=30", headers=headers)
+        self.assertEqual(analysis.status_code, 200)
+        self.assertTrue({"summary", "trend", "moods", "advice"}.issubset(analysis.json))
+
     def test_accounts_scoping_bookmarks_and_soft_trash(self):
         headers = self.basic_header()
         account = self.client.post("/api/accounts", json={
