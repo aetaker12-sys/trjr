@@ -145,17 +145,21 @@ def require_authentication():
             return Response("Authentication required",401,{"WWW-Authenticate":'Basic realm="TradeDesk Pro", charset="UTF-8"'})
     origin=request.headers.get("Origin")
     if request.method in ("POST","PUT","PATCH","DELETE") and origin:
+        fetch_site=request.headers.get("Sec-Fetch-Site","").strip().lower()
         # HTTPS reverse proxies (including PythonAnywhere) may expose the
         # internal request to Flask as HTTP. The browser's Origin host is still
         # authoritative for same-site CSRF validation, so compare hosts first
         # and use the explicit allowlist only for deliberate extra origins.
+        # Modern browsers also send Sec-Fetch-Site, which remains reliable
+        # when a PWA or hosting proxy rewrites the visible Origin.
         try: origin_host=urllib.parse.urlsplit(origin).netloc.lower()
         except ValueError: origin_host=""
         request_hosts={request.host.lower()}
         if os.environ.get("TRADEDESK_TRUST_PROXY","").lower() in ("1","true","yes"):
             forwarded=request.headers.get("X-Forwarded-Host","").split(",",1)[0].strip().lower()
             if forwarded: request_hosts.add(forwarded)
-        if origin_host not in request_hosts and origin.rstrip("/") not in ALLOWED_ORIGINS:
+        trusted_browser_request=fetch_site=="same-origin"
+        if not trusted_browser_request and origin_host not in request_hosts and origin.rstrip("/") not in ALLOWED_ORIGINS:
             return jsonify(error="cross-origin request rejected"),403
     return None
 

@@ -71,10 +71,15 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
 
     def test_foreign_origin_is_rejected(self):
-        headers={**self.basic_header(),"Origin":"https://attacker.example"}
+        headers={**self.basic_header(),"Origin":"https://attacker.example","Sec-Fetch-Site":"cross-site"}
         response=self.client.post("/api/checklist",headers=headers,json={"title":"Blocked"})
         self.assertEqual(response.status_code,403)
         self.assertEqual(response.json["error"],"cross-origin request rejected")
+
+    def test_browser_same_origin_metadata_is_accepted(self):
+        headers={**self.basic_header(),"Origin":"https://proxy-rewritten.invalid","Sec-Fetch-Site":"same-origin"}
+        response=self.client.post("/api/checklist",headers=headers,json={"title":"Browser metadata test"})
+        self.assertEqual(response.status_code,200)
 
     def test_combined_login_and_registration_screen(self):
         original=(application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION)
