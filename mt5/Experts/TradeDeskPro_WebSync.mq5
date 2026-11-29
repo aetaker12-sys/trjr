@@ -1,5 +1,5 @@
 #property copyright "TradeDesk Pro"
-#property version   "3.00"
+#property version   "3.10"
 #property strict
 
 // TradeDesk Pro MT5 history exporter and context screenshot generator.
@@ -35,6 +35,7 @@ const string MANIFEST_FILE = "TradeDeskPro\\history.csv";
 const string CAPTURE_VERSION = "v220";
 
 bool g_syncing=false;
+datetime g_last_account_sync=0;
 
 struct TradeRecord
   {
@@ -78,6 +79,8 @@ int OnInit()
       Print("TradeDesk WebSync: ApiKey is empty. Copy it from Website > Settings > WebSync.");
    if(EnableWebSync)
       Print("TradeDesk WebSync: add ",ServerURL," to Tools > Options > Expert Advisors > Allow WebRequest.");
+   if(EnableWebSync && ApiKey!="")
+      SyncAccountToWeb();
    SyncHistory();
    return(INIT_SUCCEEDED);
   }
@@ -89,6 +92,8 @@ void OnDeinit(const int reason)
 
 void OnTimer()
   {
+   if(EnableWebSync && ApiKey!="" && (g_last_account_sync==0 || TimeCurrent()-g_last_account_sync>=300))
+      SyncAccountToWeb();
    SyncHistory();
   }
 
@@ -704,6 +709,27 @@ bool PostJSON(const string endpoint,const string payload,string &response)
    return(false);
   }
 
+string AccountMetadataJSON()
+  {
+   return("\"account_login\":\""+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+
+          "\",\"account_server\":\""+JsonEscape(AccountInfoString(ACCOUNT_SERVER))+
+          "\",\"account_company\":\""+JsonEscape(AccountInfoString(ACCOUNT_COMPANY))+
+          "\",\"account_name\":\""+JsonEscape(AccountInfoString(ACCOUNT_NAME))+
+          "\",\"account_currency\":\""+JsonEscape(AccountInfoString(ACCOUNT_CURRENCY))+
+          "\",\"account_type\":\""+IntegerToString((long)AccountInfoInteger(ACCOUNT_TRADE_MODE))+
+          "\",\"account_leverage\":"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LEVERAGE))+
+          ",\"account_balance\":"+DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE),2)+
+          ",\"account_equity\":"+DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY),2));
+  }
+
+bool SyncAccountToWeb()
+  {
+   string response;
+   bool ok=PostJSON("/api/mt5/connect","{"+AccountMetadataJSON()+"}",response);
+   if(ok) g_last_account_sync=TimeCurrent();
+   return(ok);
+  }
+
 string TradeJSON(const TradeRecord &record,const string timeframe_name)
   {
    int duration=(int)MathMax(0,((long)record.close_time-(long)record.open_time)/60);
@@ -731,6 +757,7 @@ string TradeJSON(const TradeRecord &record,const string timeframe_name)
           ",\"duration_minutes\":"+IntegerToString(duration)+
           ",\"mfe\":"+DoubleToString(record.mfe,2)+
           ",\"mae\":"+DoubleToString(record.mae,2)+
+          ","+AccountMetadataJSON()+
           ",\"trade_status\":\"Closed\"}");
   }
 
@@ -764,7 +791,7 @@ bool UploadScreenshot(const ulong position_id,const string filename)
    StringToUpper(upper_filename);
    string frame=(StringFind(upper_filename,"_H1_")>=0 ? "H1" : "M5");
    string payload="{\"position_id\":\""+IntegerToString((long)position_id)+
-                  "\",\"timeframe\":\""+frame+"\",\"image_base64\":\""+base64_data+"\"}";
+                  "\",\"timeframe\":\""+frame+"\","+AccountMetadataJSON()+",\"image_base64\":\""+base64_data+"\"}";
    string response;
    return(PostJSON("/api/mt5/screenshot",payload,response));
   }

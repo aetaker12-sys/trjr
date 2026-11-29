@@ -84,6 +84,7 @@ TRADEDESK_MULTIUSER_ENABLED=true
 TRADEDESK_ALLOW_REGISTRATION=true
 TRADEDESK_SECRET_KEY=یک-رشته-تصادفی-حداقل-۶۴-کاراکتری
 TRADEDESK_REGISTRATION_CODE=کد-دعوت-خصوصی
+TRADEDESK_TWELVE_DATA_API_KEY=کلید-سرویس-Twelve-Data
 ```
 
 سپس Web App را از داشبورد PythonAnywhere Reload کنید. حساب مالک با همان `TRADEDESK_USERNAME` ساخته می‌شود و به دیتابیس موجود متصل می‌ماند. دوست شما از مسیر `/register` با کد دعوت حساب می‌سازد و اطلاعاتش در دیتابیس و پوشه‌ای کاملاً جدا ذخیره می‌شود.
@@ -99,6 +100,8 @@ TRADEDESK_REGISTRATION_CODE=کد-دعوت-خصوصی
 5. اکسپرت معاملات بسته‌شده و تصاویر M5/H1 را مستقیم با HTTPS ارسال می‌کند. ارسال مجدد همان Position ID معامله تکراری نمی‌سازد.
 
 هر API Key فقط به دیتابیس صاحب همان حساب دسترسی دارد. ساخت کلید جدید در تنظیمات، کلید قبلی را فوراً از کار می‌اندازد. کلید را در پیام عمومی، تصویر یا مخزن Git قرار ندهید.
+
+اکسپرت WebSync شماره Login، نام Server و Broker حساب MT5 را نیز ارسال می‌کند. سایت حساب متصل را خودکار تشخیص می‌دهد و معاملات و تصاویر را زیر همان حساب نگهداری می‌کند. بخش Replay نیز با کلید Twelve Data کندل‌های تاریخی را مستقیماً از سرور دریافت می‌کند؛ این کلید را فقط در `.env` سرور قرار دهید و هرگز داخل JavaScript یا اکسپرت ننویسید.
 
 ## Included in this build
 - Dark and light themes; Persian/English interface toggle.

@@ -5,7 +5,9 @@ import os
 import tempfile
 import unittest
 import io
+import json
 import uuid
+from unittest import mock
 from pypdf import PdfWriter
 
 
@@ -14,6 +16,8 @@ _temp_mt5 = tempfile.TemporaryDirectory()
 os.environ.update({
     "TRADEDESK_ENV": "production",
     "TRADEDESK_AUTH_ENABLED": "true",
+    "TRADEDESK_MULTIUSER_ENABLED": "false",
+    "TRADEDESK_ALLOW_REGISTRATION": "false",
     "TRADEDESK_DATA_DIR": _temp_data.name,
     "TRADEDESK_MT5_DROP": _temp_mt5.name,
     "TRADEDESK_USERNAME": "test-user",
@@ -61,6 +65,29 @@ class DeploymentTests(unittest.TestCase):
         response = self.client.get("/api/summary", headers={"X-API-Key": "test-api-token"})
         self.assertEqual(response.status_code, 200)
 
+    def test_same_host_https_origin_is_accepted_behind_proxy(self):
+        headers={**self.basic_header(),"Origin":"https://localhost"}
+        response=self.client.post("/api/checklist",headers=headers,json={"title":"Proxy origin test"})
+        self.assertEqual(response.status_code,200)
+
+    def test_foreign_origin_is_rejected(self):
+        headers={**self.basic_header(),"Origin":"https://attacker.example"}
+        response=self.client.post("/api/checklist",headers=headers,json={"title":"Blocked"})
+        self.assertEqual(response.status_code,403)
+        self.assertEqual(response.json["error"],"cross-origin request rejected")
+
+    def test_combined_login_and_registration_screen(self):
+        original=(application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION)
+        application.MULTIUSER_ENABLED=True; application.ALLOW_REGISTRATION=True
+        try:
+            response=self.client.get("/login")
+            self.assertEqual(response.status_code,200)
+            self.assertIn(b'action="/login"',response.data)
+            self.assertIn(b'action="/register"',response.data)
+            self.assertIn(b"auth-forest",response.data)
+        finally:
+            application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION=original
+
     def test_multiuser_registration_isolates_data_and_websync_keys(self):
         original=(application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION,application.REGISTRATION_CODE,application.app.secret_key)
         application.MULTIUSER_ENABLED=True; application.ALLOW_REGISTRATION=True; application.REGISTRATION_CODE=""; application.app.secret_key="test-session-secret"
@@ -73,15 +100,19 @@ class DeploymentTests(unittest.TestCase):
             first_key=first.get("/api/profile").json["api_key"]
             second_key=second.get("/api/profile").json["api_key"]
             self.assertNotEqual(first_key,second_key)
-            payload={"ticket":"web-"+suffix,"position_id":"pos-"+suffix,"symbol":"XAUUSD","side":"BUY","profit":25,"commission":-1,"swap":0,"trade_status":"Closed"}
+            mt_identity={"account_login":"8100"+suffix,"account_server":"Broker-Demo","account_company":"Example Broker","account_name":"Demo Hunter","account_currency":"USD","account_balance":10250,"account_equity":10270,"account_leverage":100}
+            payload={"ticket":"web-"+suffix,"position_id":"pos-"+suffix,"symbol":"XAUUSD","side":"BUY","profit":25,"commission":-1,"swap":0,"trade_status":"Closed",**mt_identity}
             self.assertEqual(first.post("/api/mt5/deal",json=payload).status_code,200)
             self.assertEqual(first.post("/api/mt5/deal",json=payload).status_code,200)
             self.assertEqual(len(first.get("/api/trades").json),1)
             self.assertEqual(second.get("/api/trades").json,[])
+            detected=[row for row in first.get("/api/accounts").json if row["mt_login"]==mt_identity["account_login"]]
+            self.assertEqual(len(detected),1)
+            self.assertEqual(first.get("/api/trades").json[0]["account_id"],detected[0]["id"])
             api_client=application.app.test_client()
             self.assertEqual(api_client.get("/api/trades",headers={"X-API-Key":first_key}).status_code,200)
             screenshot=base64.b64encode(b"\x89PNG\r\n\x1a\nwebsync-test").decode()
-            uploaded=api_client.post("/api/mt5/screenshot",headers={"X-API-Key":first_key},json={"position_id":"pos-"+suffix,"timeframe":"M5","image_base64":screenshot})
+            uploaded=api_client.post("/api/mt5/screenshot",headers={"X-API-Key":first_key},json={"position_id":"pos-"+suffix,"timeframe":"M5","image_base64":screenshot,**mt_identity})
             self.assertEqual(uploaded.status_code,200)
             self.assertEqual(len(first.get(f"/api/trades/{first.get('/api/trades').json[0]['id']}/screenshots").json),1)
             expert_download=first.get("/downloads/TradeDeskPro_WebSync.ex5")
@@ -90,6 +121,23 @@ class DeploymentTests(unittest.TestCase):
             expert_download.close()
         finally:
             application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION,application.REGISTRATION_CODE,application.app.secret_key=original
+
+    def test_online_replay_fetches_provider_candles(self):
+        original=application.TWELVE_DATA_API_KEY; application.TWELVE_DATA_API_KEY="test-key"
+        values=[]
+        for index in range(40):
+            price=2000+index
+            values.append({"datetime":f"2026-10-01 00:{index:02d}:00","open":str(price),"high":str(price+2),"low":str(price-1),"close":str(price+1),"volume":"100"})
+        response=mock.MagicMock(); response.__enter__.return_value.read.return_value=json.dumps({"status":"ok","values":values}).encode()
+        try:
+            with mock.patch.object(application.urllib.request,"urlopen",return_value=response):
+                created=self.client.post("/api/backtests/online",headers=self.basic_header(),json={"name":"Online gold","symbol":"XAUUSD","timeframe":"M5","outputsize":500})
+            self.assertEqual(created.status_code,200)
+            self.assertEqual(created.json["candles"],40)
+            run=self.client.get(f"/api/backtests/{created.json['id']}",headers=self.basic_header()).json
+            self.assertEqual(run["data_source"],"Twelve Data")
+        finally:
+            application.TWELVE_DATA_API_KEY=original
 
     def test_mt5_sync_imports_automatic_performance_metrics(self):
         manifest = os.path.join(_temp_mt5.name, "history.csv")

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dotenv import load_dotenv
 from html.parser import HTMLParser
 import sqlite3, os, csv, io, hmac, shutil, json, hashlib, re, math, secrets, mimetypes, base64, binascii
+import urllib.request, urllib.parse, urllib.error
 
 try:
     from pypdf import PdfReader
@@ -36,6 +37,8 @@ AUTH_ENABLED=os.environ.get("TRADEDESK_AUTH_ENABLED","true" if ENVIRONMENT=="pro
 MULTIUSER_ENABLED=os.environ.get("TRADEDESK_MULTIUSER_ENABLED","false").lower() in ("1","true","yes","on")
 ALLOW_REGISTRATION=os.environ.get("TRADEDESK_ALLOW_REGISTRATION","false").lower() in ("1","true","yes","on")
 REGISTRATION_CODE=os.environ.get("TRADEDESK_REGISTRATION_CODE","")
+TWELVE_DATA_API_KEY=os.environ.get("TRADEDESK_TWELVE_DATA_API_KEY","").strip()
+ALLOWED_ORIGINS={item.strip().rstrip("/") for item in os.environ.get("TRADEDESK_ALLOWED_ORIGINS","").split(",") if item.strip()}
 if bool(AUTH_USER) != bool(AUTH_PASSWORD):
     raise RuntimeError("TRADEDESK_USERNAME and TRADEDESK_PASSWORD must be set together")
 if ENVIRONMENT == "production" and AUTH_ENABLED and not (AUTH_USER and AUTH_PASSWORD):
@@ -86,6 +89,9 @@ def init_identity_store():
           id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE COLLATE NOCASE NOT NULL,
           password_hash TEXT NOT NULL, api_key TEXT UNIQUE NOT NULL, data_key TEXT UNIQUE NOT NULL,
           created_at TEXT NOT NULL, active INTEGER DEFAULT 1)""")
+        user_columns={row[1] for row in c.execute("PRAGMA table_info(users)").fetchall()}
+        for name,decl in {"display_name":"TEXT DEFAULT ''","email":"TEXT DEFAULT ''","updated_at":"TEXT DEFAULT ''"}.items():
+            if name not in user_columns: c.execute(f"ALTER TABLE users ADD COLUMN {name} {decl}")
         if AUTH_USER and AUTH_PASSWORD and not c.execute("SELECT 1 FROM users WHERE username=?",(AUTH_USER,)).fetchone():
             c.execute("INSERT INTO users(username,password_hash,api_key,data_key,created_at) VALUES(?,?,?,?,?)",
               (AUTH_USER,generate_password_hash(AUTH_PASSWORD),API_TOKEN or secrets.token_urlsafe(32),"legacy",datetime.now().isoformat(timespec="seconds")))
@@ -139,8 +145,17 @@ def require_authentication():
             return Response("Authentication required",401,{"WWW-Authenticate":'Basic realm="TradeDesk Pro", charset="UTF-8"'})
     origin=request.headers.get("Origin")
     if request.method in ("POST","PUT","PATCH","DELETE") and origin:
-        expected=f"{request.scheme}://{request.host}"
-        if origin.rstrip("/") != expected:
+        # HTTPS reverse proxies (including PythonAnywhere) may expose the
+        # internal request to Flask as HTTP. The browser's Origin host is still
+        # authoritative for same-site CSRF validation, so compare hosts first
+        # and use the explicit allowlist only for deliberate extra origins.
+        try: origin_host=urllib.parse.urlsplit(origin).netloc.lower()
+        except ValueError: origin_host=""
+        request_hosts={request.host.lower()}
+        if os.environ.get("TRADEDESK_TRUST_PROXY","").lower() in ("1","true","yes"):
+            forwarded=request.headers.get("X-Forwarded-Host","").split(",",1)[0].strip().lower()
+            if forwarded: request_hosts.add(forwarded)
+        if origin_host not in request_hosts and origin.rstrip("/") not in ALLOWED_ORIGINS:
             return jsonify(error="cross-origin request rejected"),403
     return None
 
@@ -239,6 +254,7 @@ def init():
           id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, symbol TEXT NOT NULL,
           timeframe TEXT DEFAULT 'M5', initial_balance REAL DEFAULT 10000,
           balance REAL DEFAULT 10000, candles TEXT NOT NULL DEFAULT '[]', status TEXT DEFAULT 'active',
+          data_source TEXT DEFAULT 'manual', requested_from TEXT DEFAULT '', requested_to TEXT DEFAULT '',
           created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS backtest_trades(
           id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, side TEXT NOT NULL,
@@ -262,7 +278,7 @@ def init():
           ,"import_batch_id":"INTEGER DEFAULT NULL", "import_confidence":"REAL DEFAULT 1",
           "account_name":"TEXT DEFAULT ''", "broker":"TEXT DEFAULT ''",
           "account_id":"INTEGER DEFAULT NULL", "bookmarked":"INTEGER DEFAULT 0",
-          "deleted_at":"TEXT DEFAULT NULL"
+          "deleted_at":"TEXT DEFAULT NULL", "broker_ticket":"TEXT DEFAULT ''"
         }.items():
           if name not in existing: c.execute(f"ALTER TABLE trades ADD COLUMN {name} {decl}")
         notes_existing={r[1] for r in c.execute("PRAGMA table_info(notes)").fetchall()}
@@ -271,6 +287,18 @@ def init():
         review_existing={r[1] for r in c.execute("PRAGMA table_info(daily_reviews)").fetchall()}
         for name,decl in {"sleep":"INTEGER DEFAULT 0","energy":"INTEGER DEFAULT 0","stress":"INTEGER DEFAULT 0","readiness":"INTEGER DEFAULT 0","lesson":"TEXT DEFAULT ''"}.items():
             if name not in review_existing: c.execute(f"ALTER TABLE daily_reviews ADD COLUMN {name} {decl}")
+        account_existing={r[1] for r in c.execute("PRAGMA table_info(accounts)").fetchall()}
+        for name,decl in {
+          "mt_login":"TEXT DEFAULT ''","mt_server":"TEXT DEFAULT ''","mt_company":"TEXT DEFAULT ''",
+          "mt_name":"TEXT DEFAULT ''","account_type":"TEXT DEFAULT ''","leverage":"INTEGER DEFAULT 0",
+          "last_balance":"REAL DEFAULT 0","last_equity":"REAL DEFAULT 0","last_sync_at":"TEXT DEFAULT ''",
+          "auto_detected":"INTEGER DEFAULT 0"
+        }.items():
+            if name not in account_existing: c.execute(f"ALTER TABLE accounts ADD COLUMN {name} {decl}")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_mt_identity ON accounts(mt_login,mt_server) WHERE COALESCE(mt_login,'')<>''")
+        backtest_existing={r[1] for r in c.execute("PRAGMA table_info(backtest_runs)").fetchall()}
+        for name,decl in {"data_source":"TEXT DEFAULT 'manual'","requested_from":"TEXT DEFAULT ''","requested_to":"TEXT DEFAULT ''"}.items():
+            if name not in backtest_existing: c.execute(f"ALTER TABLE backtest_runs ADD COLUMN {name} {decl}")
         # Bring forward screenshots saved by earlier versions into the gallery.
         c.execute("INSERT INTO trade_screenshots(trade_id,filename,caption,created_at) SELECT id,screenshot,'Imported legacy screenshot',COALESCE(created_at,?) FROM trades WHERE COALESCE(screenshot,'')<>'' AND NOT EXISTS (SELECT 1 FROM trade_screenshots s WHERE s.trade_id=trades.id AND s.filename=trades.screenshot)",(datetime.now().isoformat(timespec="seconds"),))
         if not c.execute("SELECT COUNT(*) FROM checklist").fetchone()[0]:
@@ -302,7 +330,8 @@ def init():
                 c.execute("UPDATE trade_events SET trade_id=? WHERE trade_id=?",(keeper["id"],extra["id"]))
                 c.execute("UPDATE voice_notes SET trade_id=? WHERE trade_id=?",(keeper["id"],extra["id"]))
                 c.execute("DELETE FROM trades WHERE id=?",(extra["id"],))
-        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_mt5_position_unique ON trades(position_id) WHERE source='MT5' AND COALESCE(position_id,'')<>''")
+        c.execute("DROP INDEX IF EXISTS idx_mt5_position_unique")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_mt5_account_position_unique ON trades(account_id,position_id) WHERE source='MT5' AND COALESCE(position_id,'')<>''")
 init_identity_store()
 init()
 def rowdict(r): return dict(r)
@@ -325,7 +354,7 @@ def login():
             target=request.args.get("next","")
             return redirect(target if target.startswith("/") and not target.startswith("//") else url_for("home"))
         error="نام کاربری یا رمز عبور نادرست است."
-    return render_template("auth.html",mode="login",error=error,registration_enabled=ALLOW_REGISTRATION)
+    return render_template("auth.html",mode="login",error=error,registration_enabled=ALLOW_REGISTRATION,invite_required=bool(REGISTRATION_CODE))
 
 @app.route("/register",methods=["GET","POST"])
 def register():
@@ -355,8 +384,21 @@ def logout():
 
 @app.get("/api/profile")
 def profile():
-    if not MULTIUSER_ENABLED or not getattr(g,"user",None): return jsonify(username=AUTH_USER or "local",multiuser=MULTIUSER_ENABLED,api_key=API_TOKEN)
-    return jsonify(username=g.user["username"],multiuser=True,api_key=g.user["api_key"])
+    if not MULTIUSER_ENABLED or not getattr(g,"user",None): return jsonify(username=AUTH_USER or "local",display_name=AUTH_USER or "Local user",email="",multiuser=MULTIUSER_ENABLED,api_key=API_TOKEN)
+    with conn() as c:
+        stats=c.execute("SELECT COUNT(*) trades,COUNT(DISTINCT account_id) active_accounts FROM trades WHERE deleted_at IS NULL").fetchone()
+        accounts_count=c.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
+        screenshots_count=c.execute("SELECT COUNT(*) FROM trade_screenshots").fetchone()[0]
+    return jsonify(username=g.user["username"],display_name=g.user.get("display_name") or g.user["username"],email=g.user.get("email") or "",
+      multiuser=True,api_key=g.user["api_key"],created_at=g.user.get("created_at"),stats={"trades":stats["trades"],"accounts":accounts_count,"active_accounts":stats["active_accounts"],"screenshots":screenshots_count})
+
+@app.patch("/api/profile")
+def update_profile():
+    if not MULTIUSER_ENABLED or not getattr(g,"user",None): return jsonify(error="user account required"),400
+    d=request.get_json(force=True); display_name=str(d.get("display_name") or "").strip()[:80]; email=str(d.get("email") or "").strip()[:160]
+    if email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): return jsonify(error="invalid email"),400
+    with identity_conn() as c: c.execute("UPDATE users SET display_name=?,email=?,updated_at=? WHERE id=?",(display_name,email,now_iso(),g.user["id"]))
+    return jsonify(ok=True,display_name=display_name,email=email)
 
 @app.post("/api/profile/api-key")
 def rotate_api_key():
@@ -436,7 +478,7 @@ def get_trades():
 @app.post("/api/trades")
 def save_trade():
     d=request.get_json(force=True)
-    fields=["ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","setup","session","tags","thesis","review","emotion_before","emotion_after","mistake","rating","source","market_condition","confidence","plan_followed","risk_percent","rr_planned","duration_minutes","news_context","entry_reason","exit_reason","trade_status","balance_before","balance_after","risk_amount","margin_used","emotion_during","entry_trigger","exit_type","mistake_category","execution_grade","confluence_score","mfe","mae","account_id"]
+    fields=["ticket","broker_ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","setup","session","tags","thesis","review","emotion_before","emotion_after","mistake","rating","source","market_condition","confidence","plan_followed","risk_percent","rr_planned","duration_minutes","news_context","entry_reason","exit_reason","trade_status","balance_before","balance_after","risk_amount","margin_used","emotion_during","entry_trigger","exit_type","mistake_category","execution_grade","confluence_score","mfe","mae","account_id"]
     if not d.get("account_id"):
         with conn() as c:
             account=c.execute("SELECT id FROM accounts ORDER BY is_default DESC,id LIMIT 1").fetchone()
@@ -503,18 +545,46 @@ def permanently_delete_trade(tid):
         target=current_storage("screenshots")/Path(filename).name
         if target.is_file(): target.unlink(missing_ok=True)
     return jsonify(ok=True)
+
+def upsert_mt5_account(c,d):
+    login=str(d.get("account_login") or "").strip(); server=str(d.get("account_server") or "").strip()[:160]
+    if not login: return int(d.get("account_id") or 0) or None
+    row=c.execute("SELECT * FROM accounts WHERE mt_login=? AND mt_server=?",(login,server)).fetchone()
+    now=now_iso(); mt_name=str(d.get("account_name") or "MetaTrader").strip()[:100]; company=str(d.get("account_company") or "").strip()[:160]
+    currency=str(d.get("account_currency") or "USD").strip()[:12] or "USD"; balance=to_float(d.get("account_balance")); equity=to_float(d.get("account_equity")); leverage=max(0,int(to_float(d.get("account_leverage"))))
+    if not row:
+        base=f"{mt_name} · {login}"; name=base; suffix=2
+        while c.execute("SELECT 1 FROM accounts WHERE name=?",(name,)).fetchone(): name=f"{base} ({suffix})"; suffix+=1
+        cur=c.execute("""INSERT INTO accounts(name,broker,currency,initial_balance,color,is_default,created_at,mt_login,mt_server,mt_company,mt_name,account_type,leverage,last_balance,last_equity,last_sync_at,auto_detected)
+          VALUES(?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,1)""",
+          (name,company,currency,balance,"#c79a3b",now,login,server,company,mt_name,str(d.get("account_type") or "MT5"),leverage,balance,equity,now))
+        return cur.lastrowid
+    c.execute("""UPDATE accounts SET broker=?,currency=?,mt_company=?,mt_name=?,account_type=?,leverage=?,last_balance=?,last_equity=?,last_sync_at=?,auto_detected=1 WHERE id=?""",
+      (company or row["broker"],currency,company,mt_name,str(d.get("account_type") or "MT5"),leverage,balance,equity,now,row["id"]))
+    return row["id"]
+
+@app.post("/api/mt5/connect")
+def mt5_connect():
+    d=request.get_json(force=True)
+    if not d.get("account_login"): return jsonify(error="account_login required"),400
+    with conn() as c: account_id=upsert_mt5_account(c,d)
+    return jsonify(ok=True,account_id=account_id,detected=True)
+
 @app.post("/api/mt5/deal")
 def mt5_deal():
     d=request.get_json(force=True); d["source"]="MT5"
     if not d.get("ticket"): return jsonify(error="ticket required"),400
     for field in ("open_time","close_time"):
         if d.get(field): d[field]=normalize_time(d[field])
-    position_id=str(d.get("position_id") or "").strip(); ticket=str(d["ticket"]).strip()
-    automatic_fields=("ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","balance_before","balance_after","risk_amount","risk_percent","margin_used","rr_planned","duration_minutes","mfe","mae","trade_status")
+    position_id=str(d.get("position_id") or "").strip(); raw_ticket=str(d["ticket"]).strip()
     with conn() as c:
-        existing=c.execute("SELECT * FROM trades WHERE source='MT5' AND position_id=?",(position_id,)).fetchone() if position_id else None
-        if not existing: existing=c.execute("SELECT * FROM trades WHERE ticket=?",(ticket,)).fetchone()
+        account_id=upsert_mt5_account(c,d); d["account_id"]=account_id; d["broker_ticket"]=raw_ticket
+        ticket=f"mt{account_id}:{raw_ticket}" if account_id else raw_ticket; d["ticket"]=ticket
+        existing=c.execute("SELECT * FROM trades WHERE source='MT5' AND account_id=? AND position_id=?",(account_id,position_id)).fetchone() if position_id and account_id else None
+        if not existing and position_id: existing=c.execute("SELECT * FROM trades WHERE source='MT5' AND position_id=?",(position_id,)).fetchone()
+        if not existing: existing=c.execute("SELECT * FROM trades WHERE ticket IN (?,?)",(ticket,raw_ticket)).fetchone()
         if existing:
+            automatic_fields=("ticket","broker_ticket","account_id","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","balance_before","balance_after","risk_amount","risk_percent","margin_used","rr_planned","duration_minutes","mfe","mae","trade_status")
             changed={field:d.get(field) for field in automatic_fields if field in d and str(d.get(field) or "")!=str(existing[field] or "")}
             if changed:
                 c.execute(f"UPDATE trades SET {','.join(field+'=?' for field in changed)} WHERE id=?",list(changed.values())+[existing["id"]])
@@ -535,7 +605,9 @@ def mt5_screenshot():
     elif raw.startswith(b"\xff\xd8\xff"): ext=".jpg"
     else: return jsonify(error="only PNG or JPEG screenshots are accepted"),400
     with conn() as c:
-        trade=c.execute("SELECT id FROM trades WHERE source='MT5' AND position_id=?",(position_id,)).fetchone()
+        account_id=upsert_mt5_account(c,d) if d.get("account_login") else None
+        trade=c.execute("SELECT id FROM trades WHERE source='MT5' AND account_id=? AND position_id=?",(account_id,position_id)).fetchone() if account_id else None
+        if not trade: trade=c.execute("SELECT id FROM trades WHERE source='MT5' AND position_id=? ORDER BY id DESC",(position_id,)).fetchone()
         if not trade: return jsonify(error="trade not found; send deal first"),404
         filename=f"web_{trade['id']}_{secure_filename(position_id)}_{frame}{ext}"
         (current_storage("screenshots")/filename).write_bytes(raw)
@@ -1232,6 +1304,51 @@ def _validate_candles(items):
         if low>min(o,close) or h<max(o,close) or low>h: continue
         candles.append({"time":str(item.get("time") or index),"open":o,"high":h,"low":low,"close":close,"volume":to_float(item.get("volume"))})
     return candles
+
+def twelve_data_symbol(value):
+    symbol=canonical_symbol(value); compact=re.sub(r"[^A-Z0-9]","",symbol)
+    quote_currencies=("USD","EUR","GBP","JPY","CHF","CAD","AUD","NZD","USDT","BTC","ETH")
+    for quote in quote_currencies:
+        if compact.endswith(quote) and len(compact)>len(quote): return compact[:-len(quote)]+"/"+quote
+    return symbol
+
+def fetch_online_candles(symbol,timeframe,start_date="",end_date="",outputsize=1000):
+    if not TWELVE_DATA_API_KEY: raise RuntimeError("Online replay needs TRADEDESK_TWELVE_DATA_API_KEY on the server")
+    intervals={"M1":"1min","M5":"5min","M15":"15min","M30":"30min","H1":"1h","H2":"2h","H4":"4h","D1":"1day"}
+    frame=str(timeframe or "M5").upper()
+    if frame not in intervals: raise ValueError("unsupported online timeframe")
+    params={"symbol":twelve_data_symbol(symbol),"interval":intervals[frame],"outputsize":max(100,min(5000,int(outputsize or 1000))),"order":"asc","timezone":"UTC","apikey":TWELVE_DATA_API_KEY}
+    if start_date: params["start_date"]=str(start_date)[:19]
+    if end_date: params["end_date"]=str(end_date)[:19]
+    url="https://api.twelvedata.com/time_series?"+urllib.parse.urlencode(params)
+    try:
+        request_object=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"TradeDeskPro/3.0"})
+        with urllib.request.urlopen(request_object,timeout=20) as response: payload=json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError,TimeoutError,json.JSONDecodeError) as exc:
+        raise RuntimeError("market data provider is temporarily unavailable") from exc
+    if payload.get("status")=="error" or not isinstance(payload.get("values"),list): raise RuntimeError(str(payload.get("message") or "No candles returned for this symbol/date range"))
+    values=payload["values"]
+    candles=_validate_candles([{"time":x.get("datetime"),"open":x.get("open"),"high":x.get("high"),"low":x.get("low"),"close":x.get("close"),"volume":x.get("volume",0)} for x in values])
+    candles.sort(key=lambda item:item["time"])
+    return candles,{"provider":"Twelve Data","provider_symbol":params["symbol"],"interval":params["interval"]}
+
+@app.get("/api/market-data/status")
+def market_data_status():
+    return jsonify(provider="Twelve Data",configured=bool(TWELVE_DATA_API_KEY),supported_timeframes=["M1","M5","M15","M30","H1","H2","H4","D1"])
+
+@app.post("/api/backtests/online")
+def create_online_backtest():
+    d=request.get_json(force=True); symbol=clean_symbol(d.get("symbol") or ""); timeframe=str(d.get("timeframe") or "M5").upper()
+    if not symbol: return jsonify(error="symbol required"),400
+    try: candles,metadata=fetch_online_candles(symbol,timeframe,d.get("start_date",""),d.get("end_date",""),d.get("outputsize",1000))
+    except ValueError as exc: return jsonify(error=str(exc)),400
+    except RuntimeError as exc: return jsonify(error=str(exc)),503
+    if len(candles)<20: return jsonify(error="provider returned fewer than 20 valid candles"),422
+    initial=to_float(d.get("initial_balance"),10000); name=(d.get("name") or f"{symbol} {timeframe} online replay").strip()[:120]
+    with conn() as c:
+        cur=c.execute("""INSERT INTO backtest_runs(name,symbol,timeframe,initial_balance,balance,candles,status,data_source,requested_from,requested_to,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",(name,symbol,timeframe,initial,initial,json.dumps(candles,separators=(',',':')),"active",metadata["provider"],d.get("start_date",""),d.get("end_date",""),now_iso(),now_iso()))
+    return jsonify(ok=True,id=cur.lastrowid,candles=len(candles),source=metadata)
 
 @app.route("/api/backtests",methods=["GET","POST"])
 def backtests():

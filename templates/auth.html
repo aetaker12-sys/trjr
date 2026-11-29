@@ -3,28 +3,64 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#0b0908">
+  <meta name="theme-color" content="#0c100e">
+  <meta name="description" content="ورود و ساخت فضای معاملاتی خصوصی TradeDesk Pro">
   <link rel="icon" href="/static/deer.png" type="image/png">
-  <title>{{ 'ساخت حساب' if mode == 'register' else 'ورود' }} · TradeDesk Pro</title>
+  <title>ورود · TradeDesk Pro</title>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body class="auth-body">
-  <main class="auth-shell">
-    <section class="auth-card">
-      <span class="auth-logo"><img src="/static/deer.png" alt="TradeDesk"></span>
-      <div class="eyebrow">PRIVATE TRADING OS</div>
-      <h1>{{ 'ساخت حساب آزمایشی' if mode == 'register' else 'ورود به TradeDesk' }}</h1>
-      <p>{{ 'ژورنال و کلید اکسپرت شما کاملاً جدا ساخته می‌شود.' if mode == 'register' else 'برای ورود به فضای معاملاتی شخصی خودت وارد شو.' }}</p>
+  <div class="auth-forest" aria-hidden="true"><i></i><i></i><i></i><span class="auth-track">· · · ◇</span></div>
+  <main class="auth-shell auth-shell-wide">
+    <section class="auth-story">
+      <div class="auth-brand"><span class="auth-logo"><img src="/static/deer.png" alt="TradeDesk"></span><div><b>TRADEDESK</b><small>THE DISCIPLINED HUNTER'S JOURNAL</small></div></div>
+      <div class="auth-story-copy">
+        <span class="eyebrow">PRIVATE TRADING OS</span>
+        <h1>هر معامله یک ردپا است.</h1>
+        <p>ردپای تصمیم‌هایت را ثبت کن، الگوهای رفتاری را بشناس و با تمرکز یک شکارچی حرفه‌ای رشد کن.</p>
+        <div class="auth-feature"><i>01</i><span><b>فضای کاملاً خصوصی</b><small>اطلاعات هر کاربر، حساب MT5 و تصاویرش جدا نگهداری می‌شود.</small></span></div>
+        <div class="auth-feature"><i>02</i><span><b>اتصال مستقیم اکسپرت</b><small>معاملات و اسکرین‌شات‌ها خودکار وارد ژورنال می‌شوند.</small></span></div>
+      </div>
+      <small class="auth-motto">TRACK · REVIEW · ADAPT</small>
+    </section>
+    <section class="auth-card auth-access" data-mode="{{ mode }}">
+      <div class="auth-mobile-brand"><img src="/static/deer.png" alt=""><b>TRADEDESK</b></div>
+      <div class="auth-tabs" role="tablist">
+        <button type="button" data-auth-tab="login" class="{{ 'active' if mode != 'register' else '' }}">ورود</button>
+        {% if registration_enabled %}<button type="button" data-auth-tab="register" class="{{ 'active' if mode == 'register' else '' }}">ساخت حساب</button>{% endif %}
+      </div>
       {% if error %}<div class="auth-error">{{ error }}</div>{% endif %}
-      <form method="post" class="form auth-form">
-        <label>نام کاربری یا ایمیل<input name="username" autocomplete="username" minlength="3" maxlength="80" required autofocus></label>
-        {% if mode == 'register' and invite_required %}<label>کد دعوت<input name="invite_code" autocomplete="one-time-code" required></label>{% endif %}
-        <label>رمز عبور<input name="password" type="password" autocomplete="{{ 'new-password' if mode == 'register' else 'current-password' }}" minlength="10" required></label>
-        {% if mode == 'register' %}<label>تکرار رمز عبور<input name="confirmation" type="password" autocomplete="new-password" minlength="10" required></label>{% endif %}
-        <button class="primary" type="submit">{{ 'ساخت حساب و ورود' if mode == 'register' else 'ورود' }}</button>
-      </form>
-      {% if mode == 'register' %}<a class="auth-switch" href="/login">حساب داری؟ وارد شو</a>{% elif registration_enabled %}<a class="auth-switch" href="/register">ساخت حساب جدید</a>{% endif %}
+      <div class="auth-pane {{ 'active' if mode != 'register' else '' }}" data-auth-pane="login">
+        <span class="eyebrow">WELCOME BACK</span><h2>ورود به ژورنال</h2><p>برای ادامه وارد فضای معاملاتی خودت شو.</p>
+        <form method="post" action="/login" class="form auth-form">
+          <label>نام کاربری یا ایمیل<input name="username" autocomplete="username" minlength="3" maxlength="80" required autofocus placeholder="trader@example.com"></label>
+          <label>رمز عبور<input name="password" type="password" autocomplete="current-password" minlength="10" required placeholder="••••••••••"></label>
+          <button class="primary" type="submit">ورود به میزکار</button>
+        </form>
+      </div>
+      {% if registration_enabled %}
+      <div class="auth-pane {{ 'active' if mode == 'register' else '' }}" data-auth-pane="register">
+        <span class="eyebrow">NEW HUNT</span><h2>ساخت فضای شخصی</h2><p>دیتابیس، تصاویر و کلید اکسپرت مستقلی برایت ساخته می‌شود.</p>
+        <form method="post" action="/register" class="form auth-form">
+          <label>نام کاربری یا ایمیل<input name="username" autocomplete="username" minlength="3" maxlength="80" required placeholder="trader@example.com"></label>
+          {% if invite_required %}<label>کد دعوت<input name="invite_code" autocomplete="one-time-code" required></label>{% endif %}
+          <label>رمز عبور<input name="password" type="password" autocomplete="new-password" minlength="10" required placeholder="حداقل ۱۰ کاراکتر"></label>
+          <label>تکرار رمز عبور<input name="confirmation" type="password" autocomplete="new-password" minlength="10" required></label>
+          <button class="primary" type="submit">ساخت حساب و ورود</button>
+        </form>
+      </div>
+      {% endif %}
+      <small class="auth-privacy">اطلاعات ورود و کلید اتصال را با شخص دیگری به اشتراک نگذار.</small>
     </section>
   </main>
+  <script>
+    document.querySelectorAll('[data-auth-tab]').forEach(button=>button.addEventListener('click',()=>{
+      const mode=button.dataset.authTab;
+      document.querySelectorAll('[data-auth-tab]').forEach(item=>item.classList.toggle('active',item===button));
+      document.querySelectorAll('[data-auth-pane]').forEach(pane=>pane.classList.toggle('active',pane.dataset.authPane===mode));
+      document.querySelector('.auth-access').dataset.mode=mode;
+      history.replaceState(null,'',mode==='register'?'/register':'/login');
+    }));
+  </script>
 </body>
 </html>

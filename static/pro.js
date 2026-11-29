@@ -159,6 +159,23 @@ function renderAccounts(){
   const active=state.accounts.find(x=>String(x.id)===String(state.activeAccount))||state.accounts[0];if(active){$("#accountCompactName").textContent=active.name;$("#accountCompactMeta").textContent=`${number(active.trade_count)} معامله · ${money(active.pnl)}`;$("#accountAvatar").textContent=active.name.slice(0,1).toUpperCase()}
   $("#accountCards").innerHTML=state.accounts.map(a=>`<article class="account-card" style="--account-color:${esc(a.color)}"><div class="account-card-head"><div><h3>${esc(a.name)}</h3><small>${esc(a.broker||"بدون بروکر")} · ${esc(a.currency)}</small></div>${a.is_default?'<span class="tag">پیش‌فرض</span>':""}</div><div class="account-metrics"><div><small>نتیجه خالص</small><b class="${a.pnl>=0?"pos":"neg"}">${money(a.pnl)}</b></div><div><small>معاملات</small><b>${number(a.trade_count)}</b></div></div></article>`).join("")||empty("حسابی تعریف نشده است.");
 }
+const renderBasicAccounts=renderAccounts;
+renderAccounts=function(){
+  renderBasicAccounts();
+  [...$("#accountCards").children].forEach((card,index)=>{
+    const account=state.accounts[index];if(!account?.mt_login)return;
+    card.querySelector(".account-card-head>div")?.insertAdjacentHTML("beforeend",`<span class="mt-account-badge">● MT5 متصل</span>`);
+    card.insertAdjacentHTML("beforeend",`<div class="account-connection"><span><small>Login</small><b>${esc(account.mt_login)}</b></span><span><small>Server</small><b>${esc(account.mt_server||"—")}</b></span><span><small>Balance / Equity</small><b>${money(account.last_balance)} / ${money(account.last_equity)}</b></span><span><small>آخرین همگام‌سازی</small><b>${formatDate(account.last_sync_at)}</b></span></div>`);
+  });
+};
+
+async function setupUserProfilePage(){
+  const anchor=$("#accountCards");if(!anchor||$("#userProfileOverview"))return;
+  anchor.insertAdjacentHTML("beforebegin",`<div class="profile-overview" id="userProfileOverview"><article class="panel"><div class="profile-identity"><span class="profile-avatar" id="profileAvatar">T</span><span><small>حساب کاربری</small><b id="profileDisplayName">—</b><small id="profileUsername">—</small></span></div><button class="outline" id="editProfileButton" type="button" style="margin-top:14px">ویرایش پروفایل</button></article><article class="panel"><div class="panelhead"><div><h3>فضای خصوصی من</h3><p>همه اطلاعات فقط در دیتابیس همین کاربر نگهداری می‌شود.</p></div></div><div class="profile-stats"><div class="profile-stat"><small>معاملات</small><b id="profileTrades">0</b></div><div class="profile-stat"><small>حساب‌ها</small><b id="profileAccounts">0</b></div><div class="profile-stat"><small>تصاویر</small><b id="profileScreenshots">0</b></div></div></article></div><div class="panel slim"><span class="mt-account-badge">● AUTO DISCOVERY</span> <small>اکسپرت Login و Server متاتریدر را تشخیص می‌دهد و معاملات و تصاویر را زیر همان حساب سازمان‌دهی می‌کند.</small></div>`);
+  const loadProfile=async()=>{const profile=await api("/api/profile");$("#profileDisplayName").textContent=profile.display_name||profile.username;$("#profileUsername").textContent=profile.email||profile.username;$("#profileAvatar").textContent=(profile.display_name||profile.username||"T").slice(0,1).toUpperCase();$("#profileTrades").textContent=number(profile.stats?.trades||0);$("#profileAccounts").textContent=number(profile.stats?.accounts||state.accounts.length);$("#profileScreenshots").textContent=number(profile.stats?.screenshots||0);return profile};
+  let profile=await loadProfile();
+  $("#editProfileButton").onclick=()=>formDialog("ویرایش حساب کاربری",`<form class="form"><label>نام نمایشی<input name="display_name" value="${esc(profile.display_name||profile.username||"")}" maxlength="80"></label><label>ایمیل<input name="email" type="email" value="${esc(profile.email||"")}" maxlength="160"></label><button class="primary" type="submit">ذخیره تغییرات</button></form>`,async data=>{await api("/api/profile",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});toast("پروفایل ذخیره شد");profile=await loadProfile()});
+}
 async function loadAccountWorkspace(){
   const [comparison,challenges]=await Promise.all([api("/api/account-comparison"),api("/api/prop-challenges")]);state.challenges=challenges;
   $("#accountComparison").innerHTML=richStats(comparison.map(x=>({name:x.name,n:x.trades,pnl:x.net,wr:x.win_rate,pf:0})));
@@ -233,6 +250,17 @@ $("#backtestFile").onchange=async event=>{
   if(candles.length){hint.textContent=`${number(candles.length)} کندل شناسایی شد · ${candles[0].time} تا ${candles.at(-1).time}`;hint.className="pos"}else{hint.textContent="ستون‌های معتبر کندل در فایل شناسایی نشد.";hint.className="neg"}
 };
 $("#backtestForm").onsubmit=async event=>{event.preventDefault();const formData=Object.fromEntries(new FormData(event.target)),file=$("#backtestFile").files[0];if(!file)return;const candles=parseCsvCandles(await file.text());if(candles.length<20){toast("فایل باید حداقل ۲۰ کندل معتبر داشته باشد.");return}formData.candles=candles;const result=await api("/api/backtests",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(formData)});toast(`${number(result.candles)} کندل آماده شد`);await openBacktest(result.id);await loadBacktestRuns()};
+function setupOnlineReplayForm(){
+  const form=$("#backtestForm"),file=$("#backtestFile");if(!form||!file)return;
+  file.closest("label")?.remove();
+  const submit=form.querySelector('button[type="submit"]');
+  submit.insertAdjacentHTML("beforebegin",`<label>از تاریخ<input name="start_date" type="date"></label><label>تا تاریخ<input name="end_date" type="date"></label><label>تعداد کندل<select name="outputsize"><option value="500">۵۰۰</option><option value="1000" selected>۱۰۰۰</option><option value="3000">۳۰۰۰</option><option value="5000">۵۰۰۰</option></select></label><div class="replay-online-note full" id="marketDataStatus">در حال بررسی سرویس دیتای آنلاین…</div>`);
+  submit.textContent="دریافت دیتا و ساخت Replay";
+  const end=new Date(),start=new Date(Date.now()-30*86400000);form.elements.end_date.value=end.toISOString().slice(0,10);form.elements.start_date.value=start.toISOString().slice(0,10);
+  api("/api/market-data/status").then(status=>{$("#marketDataStatus").innerHTML=status.configured?`<b class="replay-source">● ${esc(status.provider)}</b> آماده است · تایم‌فریم‌ها: ${status.supported_timeframes.join(" · ")}`:`<b class="neg">سرویس دیتای آنلاین تنظیم نشده</b> · کلید TRADEDESK_TWELVE_DATA_API_KEY را روی سرور قرار بده.`}).catch(()=>{});
+  form.onsubmit=async event=>{event.preventDefault();const data=Object.fromEntries(new FormData(form));submit.disabled=true;submit.textContent="در حال دریافت کندل‌ها…";try{const result=await api("/api/backtests/online",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});toast(`${number(result.candles)} کندل از ${result.source.provider} آماده شد`);await openBacktest(result.id);await loadBacktestRuns()}finally{submit.disabled=false;submit.textContent="دریافت دیتا و ساخت Replay"}};
+}
+setupOnlineReplayForm();
 $("#newBacktest").onclick=()=>{$("#backtestSetup").hidden=false;$("#backtestSetup").scrollIntoView({behavior:"smooth"})};
 async function loadBacktestRuns(){const rows=await api("/api/backtests");$("#backtestRuns").innerHTML=rows.length?rows.map(x=>`<div class="metricline"><span><b>${esc(x.name)}</b><small>${esc(x.symbol)} · ${esc(x.timeframe)} · ${number(x.trade_count)} معامله</small></span><span><b class="${x.pnl>=0?"pos":"neg"}">${money(x.pnl)}</b><button class="outline" onclick="openBacktest(${x.id})">بازکردن</button><button class="dangerbtn" onclick="deleteBacktest(${x.id})">حذف</button></span></div>`).join(""):empty("هنوز اجرای بک‌تستی ساخته نشده است.")}
 window.openBacktest=async id=>{clearInterval(replay.timer);replay.run=await api(`/api/backtests/${id}`);replay.index=Math.min(50,replay.run.candles.length-1);replay.position=null;$("#backtestSetup").hidden=true;$("#replayWorkspace").hidden=false;$("#replayTitle").textContent=replay.run.name;$("#replayMeta").textContent=`${replay.run.symbol} · ${replay.run.timeframe} · ${number(replay.run.candles.length)} candles`;renderReplay();$("#replayWorkspace").scrollIntoView({behavior:"smooth"})};
@@ -247,6 +275,41 @@ $("#replayBuy").onclick=()=>openReplayPosition("BUY");$("#replaySell").onclick=(
 $("#replayClose").onclick=async()=>{if(!replay.position||replay.index<=replay.position.entry_index){toast("حداقل یک کندل جلو برو.");return}const candle=replay.run.candles[replay.index],payload={...replay.position,exit_index:replay.index,exit:candle.close};await api(`/api/backtests/${replay.run.id}/trades`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});replay.position=null;await openBacktest(replay.run.id)};
 $("#convertBacktest").onclick=async()=>{if(!replay.run)return;const result=await api(`/api/backtests/${replay.run.id}/convert`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({account_id:state.activeAccount||null})});toast(`${number(result.imported)} معامله به ژورنال اضافه شد`);await refresh()};
 if("ResizeObserver" in window)new ResizeObserver(()=>{if(replay.run&&!$("#replayWorkspace").hidden)drawReplay()}).observe($("#replayChart"));
+
+/* Online replay extensions: indicators, random start, fast navigation and SL/TP. */
+function setupReplayExtensions(){
+  const controls=$(".replay-controls"),position=$(".position-console");if(!controls||$("#replaySkip5"))return;
+  $("#replayStepBack").insertAdjacentHTML("beforebegin",`<button id="replayRandom" class="iconbtn" title="شروع تصادفی">⌘</button><button id="replayBack5" class="iconbtn" title="پنج کندل عقب">−5</button>`);
+  $("#replayStep").insertAdjacentHTML("afterend",`<button id="replaySkip5" class="iconbtn" title="پنج کندل جلو">+5</button>`);
+  position.insertAdjacentHTML("beforeend",`<label>Stop Loss<input id="replayStopLoss" type="number" step="any" placeholder="اختیاری"></label><label>Take Profit<input id="replayTakeProfit" type="number" step="any" placeholder="اختیاری"></label>`);
+  $("#replayRandom").onclick=()=>{if(!replay.run||replay.position)return toast("ابتدا پوزیشن باز را ببند.");replay.index=Math.max(50,Math.floor(Math.random()*Math.max(1,replay.run.candles.length-80)));renderReplay()};
+  $("#replayBack5").onclick=()=>replay.position?toast("در پوزیشن باز، کندل‌به‌کندل حرکت کن."):replayStep(-5);
+  $("#replaySkip5").onclick=()=>replay.position?toast("در پوزیشن باز، کندل‌به‌کندل حرکت کن."):replayStep(5);
+}
+setupReplayExtensions();
+
+const baseDrawReplay=drawReplay;
+drawReplay=function(){
+  baseDrawReplay();if(!replay.run)return;const canvas=$("#replayChart"),ctx=canvas.getContext("2d"),rect=canvas.getBoundingClientRect(),width=Math.max(320,Math.floor(rect.width)),height=Math.max(260,Math.floor(rect.height)),pad=24,start=Math.max(0,replay.index-79),items=replay.run.candles.slice(start,replay.index+1);if(!items.length)return;
+  const min=Math.min(...items.map(x=>x.low)),max=Math.max(...items.map(x=>x.high)),range=max-min||1,xStep=(width-pad*2)/Math.max(1,items.length),y=value=>pad+(max-value)/range*(height-pad*2),dpr=Math.min(devicePixelRatio||1,2);ctx.setTransform(dpr,0,0,dpr,0,0);
+  const drawMA=(period,color)=>{ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=1.5;let started=false;items.forEach((_,local)=>{const global=start+local;if(global<period-1)return;const slice=replay.run.candles.slice(global-period+1,global+1),average=slice.reduce((sum,c)=>sum+c.close,0)/period,x=pad+local*xStep+xStep/2;started?ctx.lineTo(x,y(average)):(ctx.moveTo(x,y(average)),started=true)});if(started)ctx.stroke()};
+  drawMA(20,"#c79a3b");drawMA(50,"#779089");
+};
+
+const baseOpenReplayPosition=openReplayPosition;
+openReplayPosition=function(side){baseOpenReplayPosition(side);if(replay.position){replay.position.sl=nval($("#replayStopLoss").value)||0;replay.position.tp=nval($("#replayTakeProfit").value)||0;renderReplay()}};
+
+async function closeReplayPosition(exitPrice,reason="Manual"){
+  if(!replay.position||replay.closing||replay.index<=replay.position.entry_index)return;replay.closing=true;
+  const runId=replay.run.id,index=replay.index,payload={...replay.position,exit_index:index,exit:exitPrice,exit_reason:reason};
+  try{await api(`/api/backtests/${runId}/trades`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});replay.run=await api(`/api/backtests/${runId}`);replay.index=index;replay.position=null;renderReplay();toast(reason==="Manual"?"پوزیشن بسته شد":`خروج خودکار: ${reason}`)}finally{replay.closing=false}
+}
+$("#replayClose").onclick=()=>{if(!replay.position||replay.index<=replay.position.entry_index)return toast("حداقل یک کندل جلو برو.");closeReplayPosition(replay.run.candles[replay.index].close,"Manual")};
+const baseReplayStep=replayStep;
+replayStep=function(direction=1){baseReplayStep(direction);if(!replay.position||replay.closing)return;const candle=replay.run.candles[replay.index],p=replay.position;let exit=0,reason="";if(p.side==="BUY"){if(p.sl&&candle.low<=p.sl){exit=p.sl;reason="Stop Loss"}else if(p.tp&&candle.high>=p.tp){exit=p.tp;reason="Take Profit"}}else{if(p.sl&&candle.high>=p.sl){exit=p.sl;reason="Stop Loss"}else if(p.tp&&candle.low<=p.tp){exit=p.tp;reason="Take Profit"}}if(reason)void closeReplayPosition(exit,reason)};
+const baseOpenBacktest=window.openBacktest;
+window.openBacktest=async id=>{await baseOpenBacktest(id);if(replay.run?.data_source)$("#replayMeta").textContent+=` · ${replay.run.data_source}`};
+document.addEventListener("keydown",event=>{if(!replay.run||$("#replayWorkspace").hidden||/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName))return;if(event.key==="ArrowRight")replayStep(1);if(event.key==="ArrowLeft")replayStep(-1);if(event.key.toLowerCase()==="b")openReplayPosition("BUY");if(event.key.toLowerCase()==="s")openReplayPosition("SELL");if(event.code==="Space"){event.preventDefault();$("#replayPlay").click()}});
 
 /* ---------- Enhanced refresh ---------- */
 window.refresh=async function(){
@@ -268,7 +331,7 @@ let installPrompt=null;window.addEventListener("beforeinstallprompt",event=>{eve
 if("serviceWorker" in navigator)window.addEventListener("load",()=>navigator.serviceWorker.register("/static/sw.js").catch(()=>{}));
 setInterval(()=>renderSessionClock(),30000);setInterval(renderTehranClock,1000);renderTehranClock();
 const route=location.hash.slice(1);if(route&&document.getElementById(route))showPage(route);
-applyWidgetPreferences();refresh();
+applyWidgetPreferences();refresh().then(setupUserProfilePage);
 
 /* ---------- v4 compact workspace ---------- */
 function setupProductNavigation(){

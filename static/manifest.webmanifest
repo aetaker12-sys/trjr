@@ -8,8 +8,8 @@
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#07131a",
-  "theme_color": "#07131a",
+  "background_color": "#0c100e",
+  "theme_color": "#0c100e",
   "icons": [
     {
       "src": "/static/deer.png",

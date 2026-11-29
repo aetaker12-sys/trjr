@@ -10,6 +10,7 @@ WebSync installation (hosted website)
 6) The Expert sends closed positions and their M5/H1 screenshots directly over HTTPS. Repeated scans are idempotent and do not create duplicate trades.
 
 The hosted WebSync version does not need access to the server filesystem. MT5 must be open only while it is expected to discover and upload newly closed positions. When reopened later, it scans history and uploads positions it has not sent before.
+The Expert also sends the MT5 login, server, broker, currency, leverage, balance and equity. TradeDesk creates or updates the matching connected account automatically and organizes its trades and screenshots under that account.
 
 Installation
 1) In MT5 choose File -> Open Data Folder.
