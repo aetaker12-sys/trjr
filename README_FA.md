@@ -70,6 +70,36 @@ docker compose start app
 - همگام‌سازی پوشه‌ای MT5 (`/api/mt5/sync`) فقط وقتی کار می‌کند که پوشه export اکسپرت روی همان میزبان در دسترس کانتینر قرار گرفته باشد. برای MT5 روی رایانه دیگر، ارسال مستقیم API یا انتقال امن فایل‌ها لازم است.
 - در حالت محلی، آدرس `http://127.0.0.1:5050` را به WebRequest allowlist در MT5 اضافه کنید.
 
+## حساب‌های چندکاربره و PythonAnywhere
+
+برای اینکه هر شخص حساب، دیتابیس، تصاویر و کلید اکسپرت مستقل داشته باشد، متغیرهای زیر را در فایل `.env` روی سرور قرار دهید. مقادیر secret و کد دعوت را خودتان با رشته‌های طولانی و تصادفی جایگزین کنید:
+
+```env
+TRADEDESK_ENV=production
+TRADEDESK_AUTH_ENABLED=true
+TRADEDESK_USERNAME=نام-کاربری-مالک
+TRADEDESK_PASSWORD=رمز-طولانی-مالک
+TRADEDESK_API_TOKEN=توکن-قدیمی-مالک
+TRADEDESK_MULTIUSER_ENABLED=true
+TRADEDESK_ALLOW_REGISTRATION=true
+TRADEDESK_SECRET_KEY=یک-رشته-تصادفی-حداقل-۶۴-کاراکتری
+TRADEDESK_REGISTRATION_CODE=کد-دعوت-خصوصی
+```
+
+سپس Web App را از داشبورد PythonAnywhere Reload کنید. حساب مالک با همان `TRADEDESK_USERNAME` ساخته می‌شود و به دیتابیس موجود متصل می‌ماند. دوست شما از مسیر `/register` با کد دعوت حساب می‌سازد و اطلاعاتش در دیتابیس و پوشه‌ای کاملاً جدا ذخیره می‌شود.
+
+بعد از اولین ثبت‌نام موفق می‌توانید `TRADEDESK_ALLOW_REGISTRATION=false` کنید و دوباره Reload بزنید تا ساخت حساب جدید بسته شود. کد دعوت و ثبت‌نام آزاد را دائماً روشن نگذارید.
+
+### اتصال اکسپرت WebSync
+
+1. فایل `mt5/Experts/TradeDeskPro_WebSync.ex5` را در `MQL5/Experts` قرار دهید.
+2. کاربر در سایت به `تنظیمات → اتصال اکسپرت WebSync` می‌رود و Server URL و API Key شخصی خودش را برمی‌دارد.
+3. این دو مقدار را در ورودی‌های اکسپرت قرار می‌دهد.
+4. در MT5 از مسیر `Tools → Options → Expert Advisors` گزینه WebRequest را فعال و فقط origin سایت، مثلاً `https://aminmrp.pythonanywhere.com`، اضافه می‌کند.
+5. اکسپرت معاملات بسته‌شده و تصاویر M5/H1 را مستقیم با HTTPS ارسال می‌کند. ارسال مجدد همان Position ID معامله تکراری نمی‌سازد.
+
+هر API Key فقط به دیتابیس صاحب همان حساب دسترسی دارد. ساخت کلید جدید در تنظیمات، کلید قبلی را فوراً از کار می‌اندازد. کلید را در پیام عمومی، تصویر یا مخزن Git قرار ندهید.
+
 ## Included in this build
 - Dark and light themes; Persian/English interface toggle.
 - Dashboard KPIs: net P/L, win rate, profit factor, expectancy, average win/loss.

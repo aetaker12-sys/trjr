@@ -1,4 +1,4 @@
-const CACHE = "tradedesk-static-v13-multiuser-websync";
+const CACHE = "tradedesk-static-v14-multiuser-websync";
 const STATIC_ASSETS = [
   "/static/style.css",
   "/static/app.js",

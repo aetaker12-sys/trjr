@@ -1,5 +1,16 @@
 TradeDesk Pro MT5 Auto Capture (v2.2)
 
+WebSync installation (hosted website)
+1) Use Experts/TradeDeskPro_WebSync.ex5, or compile TradeDeskPro_WebSync.mq5.
+2) Attach it to one chart and enable Algo Trading.
+3) In the website open Settings -> WebSync and copy Server URL and API Key.
+4) Paste both values into the Expert inputs. Never share the API Key with another user.
+5) In MT5 open Tools -> Options -> Expert Advisors, enable WebRequest and add only the website origin, for example:
+   https://aminmrp.pythonanywhere.com
+6) The Expert sends closed positions and their M5/H1 screenshots directly over HTTPS. Repeated scans are idempotent and do not create duplicate trades.
+
+The hosted WebSync version does not need access to the server filesystem. MT5 must be open only while it is expected to discover and upload newly closed positions. When reopened later, it scans history and uploads positions it has not sent before.
+
 Installation
 1) In MT5 choose File -> Open Data Folder.
 2) Copy Experts/TradeDeskPro_AutoCapture.mq5 to MQL5/Experts.
@@ -35,3 +46,4 @@ Notes
 - MT5 history does not contain an original screen image or the original chart timeframe/zoom. Historical screenshots are reconstructed from broker candle data.
 - The supplied template references SessionWindowsPro_3_0.ex5. Install that custom indicator if its plots are required.
 - This source was compiled with MetaEditor 5 with 0 errors and 0 warnings. Broker-specific symbols still require their historical candles to be available in Market Watch.
+- WebRequest cannot run in the MT5 Strategy Tester. Test WebSync on a demo account in the terminal.

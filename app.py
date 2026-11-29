@@ -66,11 +66,19 @@ def _legacy_authorized():
             return True
     return False
 
+@contextmanager
 def identity_conn():
     c=sqlite3.connect(USERS_DB,timeout=30)
     c.row_factory=sqlite3.Row
     c.execute("PRAGMA busy_timeout=30000")
-    return c
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
 
 def init_identity_store():
     with identity_conn() as c:
@@ -358,6 +366,12 @@ def rotate_api_key():
     g.user["api_key"]=token
     return jsonify(ok=True,api_key=token)
 
+@app.get("/downloads/TradeDeskPro_WebSync.ex5")
+def download_websync_expert():
+    expert=ROOT/"mt5"/"Experts"/"TradeDeskPro_WebSync.ex5"
+    if not expert.is_file(): abort(404)
+    return send_file(expert,as_attachment=True,download_name="TradeDeskPro_WebSync.ex5",mimetype="application/octet-stream")
+
 def record_event(c,trade_id,event_type,title,details=None):
     c.execute("INSERT INTO trade_events(trade_id,event_type,title,details,created_at) VALUES(?,?,?,?,?)",
       (trade_id,event_type,title,json.dumps(details or {},ensure_ascii=False),now_iso()))
@@ -493,6 +507,8 @@ def permanently_delete_trade(tid):
 def mt5_deal():
     d=request.get_json(force=True); d["source"]="MT5"
     if not d.get("ticket"): return jsonify(error="ticket required"),400
+    for field in ("open_time","close_time"):
+        if d.get(field): d[field]=normalize_time(d[field])
     position_id=str(d.get("position_id") or "").strip(); ticket=str(d["ticket"]).strip()
     automatic_fields=("ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","balance_before","balance_after","risk_amount","risk_percent","margin_used","rr_planned","duration_minutes","mfe","mae","trade_status")
     with conn() as c:

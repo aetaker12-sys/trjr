@@ -752,9 +752,9 @@ bool UploadScreenshot(const ulong position_id,const string filename)
      }
    uchar raw[],key[],encoded[];
    ArrayResize(raw,size);
-   int read=FileReadArray(file,raw,0,size);
+   uint read=FileReadArray(file,raw,0,size);
    FileClose(file);
-   if(read!=size || CryptEncode(CRYPT_BASE64,raw,key,encoded)<=0)
+   if(read!=(uint)size || CryptEncode(CRYPT_BASE64,raw,key,encoded)<=0)
      {
       Print("TradeDesk WebSync: cannot encode screenshot ",filename," error=",GetLastError());
       return(false);

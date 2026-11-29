@@ -506,6 +506,12 @@ applyFullLanguage();
 
 async function setupWebSyncProfile(){
   const key=$("#expertApiKey");if(!key)return;
+  const expertActions=$("#copyExpertConfig").parentElement;
+  if(!$("#downloadWebSync")){
+    const download=document.createElement("a");download.id="downloadWebSync";download.className="outline button-link";
+    download.href="/downloads/TradeDeskPro_WebSync.ex5";download.download="TradeDeskPro_WebSync.ex5";
+    download.textContent=tr("دانلود اکسپرت","Download Expert");expertActions.insertBefore(download,$("#rotateApiKey"));
+  }
   try{
     const profile=await api("/api/profile");key.value=profile.api_key||"";$("#profileName").textContent=profile.username?`${tr("حساب","Account")}: ${profile.username}`:"";
     $("#logoutButton").hidden=!profile.multiuser;

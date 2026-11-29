@@ -4,5 +4,6 @@ __pycache__/
 .env
 .runtime/
 .pytest_cache/
+*_compile.log
 data/*
 !data/.gitkeep

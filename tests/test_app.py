@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 import io
+import uuid
 from pypdf import PdfWriter
 
 
@@ -59,6 +60,36 @@ class DeploymentTests(unittest.TestCase):
     def test_api_token_is_supported(self):
         response = self.client.get("/api/summary", headers={"X-API-Key": "test-api-token"})
         self.assertEqual(response.status_code, 200)
+
+    def test_multiuser_registration_isolates_data_and_websync_keys(self):
+        original=(application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION,application.REGISTRATION_CODE,application.app.secret_key)
+        application.MULTIUSER_ENABLED=True; application.ALLOW_REGISTRATION=True; application.REGISTRATION_CODE=""; application.app.secret_key="test-session-secret"
+        try:
+            suffix=uuid.uuid4().hex[:8]
+            first=application.app.test_client(); second=application.app.test_client()
+            for client,name in ((first,"alice"+suffix),(second,"bob"+suffix)):
+                response=client.post("/register",data={"username":name,"password":"strong-password-123","confirmation":"strong-password-123"})
+                self.assertEqual(response.status_code,302)
+            first_key=first.get("/api/profile").json["api_key"]
+            second_key=second.get("/api/profile").json["api_key"]
+            self.assertNotEqual(first_key,second_key)
+            payload={"ticket":"web-"+suffix,"position_id":"pos-"+suffix,"symbol":"XAUUSD","side":"BUY","profit":25,"commission":-1,"swap":0,"trade_status":"Closed"}
+            self.assertEqual(first.post("/api/mt5/deal",json=payload).status_code,200)
+            self.assertEqual(first.post("/api/mt5/deal",json=payload).status_code,200)
+            self.assertEqual(len(first.get("/api/trades").json),1)
+            self.assertEqual(second.get("/api/trades").json,[])
+            api_client=application.app.test_client()
+            self.assertEqual(api_client.get("/api/trades",headers={"X-API-Key":first_key}).status_code,200)
+            screenshot=base64.b64encode(b"\x89PNG\r\n\x1a\nwebsync-test").decode()
+            uploaded=api_client.post("/api/mt5/screenshot",headers={"X-API-Key":first_key},json={"position_id":"pos-"+suffix,"timeframe":"M5","image_base64":screenshot})
+            self.assertEqual(uploaded.status_code,200)
+            self.assertEqual(len(first.get(f"/api/trades/{first.get('/api/trades').json[0]['id']}/screenshots").json),1)
+            expert_download=first.get("/downloads/TradeDeskPro_WebSync.ex5")
+            self.assertEqual(expert_download.status_code,200)
+            self.assertIn("attachment",expert_download.headers.get("Content-Disposition",""))
+            expert_download.close()
+        finally:
+            application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION,application.REGISTRATION_CODE,application.app.secret_key=original
 
     def test_mt5_sync_imports_automatic_performance_metrics(self):
         manifest = os.path.join(_temp_mt5.name, "history.csv")
