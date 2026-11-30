@@ -1,4 +1,4 @@
-TradeDesk Pro MT5 Auto Capture (v2.2)
+TradeDesk Pro MT5 Auto Capture (v3.17)
 
 WebSync installation (hosted website)
 1) Use Experts/TradeDeskPro_WebSync.ex5, or compile TradeDeskPro_WebSync.mq5.
@@ -21,19 +21,19 @@ Installation
 
 Screenshot behavior
 - Each closed position is reconstructed from the history of its actual broker symbol.
-- Every position receives two verified views: M5 for execution and H1 for market structure.
-- M5 defaults to 20 bars before entry and up to 12 available bars after exit.
-- H1 defaults to 12 bars before entry and up to 8 available bars after exit.
+- Every position receives verified M1, M5 and H1 views around the actual entry and exit.
+- M1 uses a wide intraday view, M5 a balanced execution view, and H1 a closer structure view.
 - Entry and exit are marked with vertical lines, price lines, arrows, symbol, side, timeframe, and timestamps.
 - The price scale is calculated from the visible candles of the target symbol and includes both execution prices. No symbol-specific price or digit assumptions are used.
-- Price/time objects inherited from the template are removed from the temporary chart. Screen-anchored panels and controls are preserved.
-- Images are named position_<position-id>_<timeframe>_v220_context.png. The site validates the position id before attaching them.
+- The selected user template is preserved completely, including its manager panel, indicators, session shading, levels and annotations.
+- Images are named position_<position-id>_<timeframe>_v317_context.png. The site validates the position id before attaching them.
 - Account balance before/after, account growth inputs, cash risk, risk percentage, used margin, planned R:R, holding time, MFE, and MAE are exported automatically for the performance summary.
 
 Useful inputs
+- M1BarsBeforeEntry / M1BarsAfterExit: wide intraday context around the trade.
 - M5BarsBeforeEntry / M5BarsAfterExit: execution-view context.
 - H1BarsBeforeEntry / H1BarsAfterExit: structure-view context.
-- CaptureScale: defaults to 4 for larger candles and zooms out only when the requested context does not fit.
+- M1/M5/H1CaptureScale: independent zoom defaults (1/3/4) matching the wide, balanced and close reference views.
 - CaptureM1 / CaptureM5 / CaptureH1: choose the three context frames sent for every closed position.
 - ForceRegenerateScreenshots: one-shot rebuild on attach. It automatically stops forcing after the first synchronization pass.
 - MaximumPositions / HistoryDays: limit history processing time.

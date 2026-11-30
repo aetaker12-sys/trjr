@@ -1,5 +1,5 @@
 #property copyright "TradeDesk Pro"
-#property version   "3.16"
+#property version   "3.17"
 #property strict
 
 // TradeDesk Pro MT5 history exporter and context screenshot generator.
@@ -22,16 +22,16 @@ input ENUM_TDP_TEMPLATE TemplatePreset          = TEMPLATE_NONE;
 input ENUM_TIMEFRAMES ExecutionTimeframe        = PERIOD_M5;
 input ENUM_TIMEFRAMES HigherTimeframe           = PERIOD_H1;
 input bool            CaptureM1                 = true;
-input int             M1BarsBeforeEntry         = 42;
-input int             M1BarsAfterExit           = 24;
-input int             M5BarsBeforeEntry         = 18;
-input int             M5BarsAfterExit           = 10;
-input int             H1BarsBeforeEntry         = 6;
-input int             H1BarsAfterExit           = 4;
+input int             M1BarsBeforeEntry         = 90;
+input int             M1BarsAfterExit           = 60;
+input int             M5BarsBeforeEntry         = 50;
+input int             M5BarsAfterExit           = 35;
+input int             H1BarsBeforeEntry         = 18;
+input int             H1BarsAfterExit           = 12;
 input int             MaximumCandlesInFrame     = 160;
-input int             M1CaptureScale            = 4;    // More context without tiny candles.
-input int             M5CaptureScale            = 5;    // Closer execution view.
-input int             H1CaptureScale            = 5;    // Closer structure view.
+input int             M1CaptureScale            = 1;    // Wide intraday context, like the reference M1 view.
+input int             M5CaptureScale            = 3;    // Balanced execution context.
+input int             H1CaptureScale            = 4;    // Closer market-structure context.
 input int             ImageWidth                = 1272;
 input int             ImageHeight               = 585;
 input int             RenderDelayMilliseconds   = 700;
@@ -50,7 +50,7 @@ input int             WebTimeoutMilliseconds      = 15000;
 
 const string OUTPUT_FOLDER = "TradeDeskPro";
 const string MANIFEST_FILE = "TradeDeskPro\\history.csv";
-const string CAPTURE_VERSION = "v316";
+const string CAPTURE_VERSION = "v317";
 
 bool g_syncing=false;
 datetime g_last_account_sync=0;
@@ -395,7 +395,7 @@ bool EnsureSeries(const string symbol,const ENUM_TIMEFRAMES timeframe,
    return(false);
   }
 
-void RemoveForeignChartObjects(const long chart_id)
+void RemoveOldTradeDeskObjects(const long chart_id)
   {
    int total=ObjectsTotal(chart_id,-1,-1);
    for(int i=total-1;i>=0;i--)
@@ -403,30 +403,12 @@ void RemoveForeignChartObjects(const long chart_id)
       string name=ObjectName(chart_id,i,-1,-1);
       if(name=="")
          continue;
-      // Templates may contain trading panels, horizontal levels and labels.
-      // Keep indicator buffers/styles, but never let their UI objects leak into
-      // a journal screenshot. TradeDesk objects are added with the TDP_ prefix.
-      if(StringFind(name,"TDP_")!=0)
+      // The user's template is part of the journal context: retain its panel,
+      // indicators, sessions, levels and annotations. Only remove markers from
+      // an earlier TradeDesk render before adding the current trade markers.
+      if(StringFind(name,"TDP_")==0)
          ObjectDelete(chart_id,name);
      }
-  }
-
-bool HasInteractiveTemplatePanel(const long chart_id)
-  {
-   int labels=0;
-   int total=ObjectsTotal(chart_id,-1,-1);
-   for(int i=0;i<total;i++)
-     {
-      string name=ObjectName(chart_id,i,-1,-1);
-      if(name=="") continue;
-      ENUM_OBJECT type=(ENUM_OBJECT)ObjectGetInteger(chart_id,name,OBJPROP_TYPE);
-      if(type==OBJ_BUTTON || type==OBJ_EDIT || type==OBJ_RECTANGLE_LABEL ||
-         type==OBJ_BITMAP_LABEL)
-         return(true);
-      if(type==OBJ_LABEL && ++labels>=4)
-         return(true);
-     }
-   return(false);
   }
 
 int CaptureScaleFor(const ENUM_TIMEFRAMES timeframe)
@@ -593,24 +575,6 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
    if(template_name!="")
       ChartApplyTemplate(chart_id,template_name);
    Sleep(RenderDelayMilliseconds);
-   // Templates saved from a working trading chart may contain a trade-manager
-   // EA or panel. Such a template is unsafe for an unattended screenshot:
-   // close that chart (which also unloads the panel) and continue cleanly.
-   if(template_name!="" && HasInteractiveTemplatePanel(chart_id))
-     {
-      Print("TradeDesk Pro: template ",template_name,
-            " contains an interactive panel; using a clean capture chart.");
-      ChartClose(chart_id);
-      chart_id=ChartOpen(record.symbol,timeframe);
-      if(chart_id==0)
-        {
-         Print("TradeDesk Pro: clean ChartOpen failed for ",record.symbol,
-               " error=",GetLastError());
-         return(false);
-        }
-      ChartSetInteger(chart_id,CHART_BRING_TO_TOP,false);
-      Sleep(RenderDelayMilliseconds);
-     }
    ChartSetSymbolPeriod(chart_id,record.symbol,timeframe);
    ChartSetInteger(chart_id,CHART_AUTOSCROLL,false);
    ChartSetInteger(chart_id,CHART_SHIFT,false);
@@ -619,7 +583,7 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
    ChartSetInteger(chart_id,CHART_SCALEFIX_11,false);
    ChartSetInteger(chart_id,CHART_SCALE_PT_PER_BAR,false);
    ChartSetInteger(chart_id,CHART_SHOW_TRADE_LEVELS,false);
-   RemoveForeignChartObjects(chart_id);
+   RemoveOldTradeDeskObjects(chart_id);
    ChartRedraw(chart_id);
    Sleep(RenderDelayMilliseconds);
 
@@ -690,9 +654,8 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
    AddTradeMarkers(chart_id,record,visible_from,visible_to,timeframe);
    ChartRedraw(chart_id);
    Sleep(RenderDelayMilliseconds);
-   // A template indicator/EA can recreate its panel after the first cleanup.
-   // Strip it one final time immediately before capture, preserving TDP markers.
-   RemoveForeignChartObjects(chart_id);
+   // Do not clean foreign objects here: panels, session shading, indicators and
+   // the user's own levels are intentionally part of the requested screenshot.
    ChartRedraw(chart_id);
 
    string local_path=OUTPUT_FOLDER+"\\"+filename;
@@ -920,7 +883,7 @@ bool SyncTradeToWeb(const TradeRecord &record,const string screenshots,const str
       return(false);
    // Version the local marker so a repaired/new server connection gets one safe
    // history replay. The server de-duplicates by account and position ID.
-   string marker="TDPWS316_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+   string marker="TDPWS317_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
    if(!ForceWebResync && GlobalVariableCheck(marker))
       return(true);
    string response;
@@ -1000,7 +963,7 @@ void SyncHistory()
       CalculateTradeMetrics(record,balance_snapshots);
 
       string screenshot="",timeframe_name=TimeframeName(ExecutionTimeframe);
-      string marker="TDPWS316_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+      string marker="TDPWS317_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
       bool needs_work=(!EnableWebSync || ForceWebResync || !GlobalVariableCheck(marker) || !ExpectedScreenshotsExist(record));
       if(needs_work)
         {
