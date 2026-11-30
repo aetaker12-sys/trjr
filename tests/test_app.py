@@ -42,12 +42,14 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(response.json, {"status": "ok"})
 
     def test_private_routes_require_authentication(self):
-        response = self.client.get("/")
+        landing = self.client.get("/")
+        self.assertEqual(landing.status_code, 200)
+        response = self.client.get("/app")
         self.assertEqual(response.status_code, 401)
         self.assertIn("Basic", response.headers["WWW-Authenticate"])
 
     def test_basic_auth_opens_application(self):
-        response = self.client.get("/", headers=self.basic_header())
+        response = self.client.get("/app", headers=self.basic_header())
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"TradeDesk Pro", response.data)
 
@@ -208,9 +210,11 @@ class DeploymentTests(unittest.TestCase):
           content_type="multipart/form-data",headers=self.basic_header())
         self.assertEqual(committed.status_code,200)
         self.assertEqual(committed.json["imported"],1)
+        self.assertEqual(len(committed.json["trade_ids"]),1)
         batch_id=committed.json["batch_id"]
         trades=self.client.get("/api/trades",headers=self.basic_header()).json
         trade=next(item for item in trades if item["ticket"]=="file-import-1001")
+        self.assertEqual(committed.json["trade_ids"],[trade["id"]])
         events=self.client.get(f"/api/trades/{trade['id']}/events",headers=self.basic_header()).json
         self.assertEqual(events[0]["event_type"],"import")
         duplicate=self.client.post("/api/imports",data={"file":(io.BytesIO(payload),"statement.csv")},

@@ -126,7 +126,7 @@ def current_storage(kind):
 
 @app.before_request
 def require_authentication():
-    public=request.path in ("/healthz","/login","/register") or request.path.startswith(("/static/","/share/"))
+    public=request.path in ("/","/about","/healthz","/login","/register") or request.path.startswith(("/static/","/share/"))
     if MULTIUSER_ENABLED:
         header=request.headers.get("Authorization","")
         bearer=header[7:].strip() if header.lower().startswith("bearer ") else ""
@@ -372,7 +372,7 @@ def login():
         if user and check_password_hash(user["password_hash"],password):
             session.clear(); session["user_id"]=user["id"]
             target=request.args.get("next","")
-            return redirect(target if target.startswith("/") and not target.startswith("//") else url_for("home"))
+            return redirect(target if target.startswith("/") and not target.startswith("//") else url_for("dashboard"))
         error="نام کاربری یا رمز عبور نادرست است."
     return render_template("auth.html",mode="login",error=error,registration_enabled=ALLOW_REGISTRATION,invite_required=bool(REGISTRATION_CODE))
 
@@ -394,7 +394,7 @@ def register():
                     user_id=cur.lastrowid
                     user=c.execute("SELECT * FROM users WHERE id=?",(user_id,)).fetchone()
                 set_request_user(user); init(); session.clear(); session["user_id"]=user_id
-                return redirect(url_for("home"))
+                return redirect(url_for("dashboard"))
             except sqlite3.IntegrityError: error="این نام کاربری قبلاً ثبت شده است."
     return render_template("auth.html",mode="register",error=error,registration_enabled=True,invite_required=bool(REGISTRATION_CODE))
 
@@ -485,7 +485,13 @@ def healthz():
     except sqlite3.Error:
         return jsonify(status="unhealthy"),503
 @app.get("/")
-def home(): return render_template("index.html")
+def home(): return render_template("landing.html")
+
+@app.get("/about")
+def about(): return render_template("about.html")
+
+@app.get("/app")
+def dashboard(): return render_template("index.html")
 @app.get("/api/health")
 def health():
     with conn() as c:
@@ -981,7 +987,7 @@ def commit_import():
         trade,error=normalized_import_trade(row,index,digest)
         if trade: trades.append(trade)
         else: rejected+=1
-    imported=duplicates=0
+    imported=duplicates=0; imported_ids=[]
     with conn() as c:
         existing=c.execute("SELECT id,status FROM import_batches WHERE file_hash=?",(digest,)).fetchone()
         if existing: return jsonify(error="This exact file is already present in import history",batch_id=existing[0],status=existing[1]),409
@@ -994,12 +1000,13 @@ def commit_import():
             values=[trade.get(field) for field in fields]
             c.execute(f"INSERT INTO trades({','.join(fields)},import_batch_id,created_at) VALUES({','.join(['?']*len(fields))},?,?)",values+[batch_id,now_iso()])
             tid=c.execute("SELECT last_insert_rowid()").fetchone()[0]
+            imported_ids.append(tid)
             record_event(c,tid,"import",f"Imported from {safe}",{"batch_id":batch_id,"confidence":trade["import_confidence"]})
             imported+=1
         status="completed" if imported or duplicates else "needs_review"
         c.execute("UPDATE import_batches SET status=?,imported_count=?,duplicate_count=? WHERE id=?",(status,imported,duplicates,batch_id))
     (current_storage("imports")/f"{batch_id}_{safe}").write_bytes(raw)
-    return jsonify(ok=True,batch_id=batch_id,imported=imported,duplicates=duplicates,rejected=rejected,warnings=warnings)
+    return jsonify(ok=True,batch_id=batch_id,imported=imported,trade_ids=imported_ids,duplicates=duplicates,rejected=rejected,warnings=warnings)
 
 @app.get("/api/imports")
 def import_history():
@@ -1427,7 +1434,7 @@ def market_watch_quotes():
 
 @app.get("/api/market-data/status")
 def market_data_status():
-    return jsonify(provider="Twelve Data",configured=bool(TWELVE_DATA_API_KEY),supported_timeframes=["M1","M5","M15","M30","H1","H2","H4","D1"])
+    return jsonify(provider="Online Market Data",configured=bool(TWELVE_DATA_API_KEY),supported_timeframes=["M1","M5","M15","M30","H1","H2","H4","D1"])
 
 @app.post("/api/backtests/online")
 def create_online_backtest():

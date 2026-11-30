@@ -1,23 +1,23 @@
 #property copyright "TradeDesk Pro"
-#property version   "3.13"
+#property version   "3.14"
 #property strict
 
 // TradeDesk Pro MT5 history exporter and context screenshot generator.
 // Screenshots are reconstructed from broker history; they are not snapshots
 // of the terminal at the original execution time.
 
-input string          TemplateName              = "TradeDeskPro_User.tpl";
+input group "Screenshot context"
+input bool            UseChartTemplate          = false;
+input string          TemplateName              = ""; // Any template from Profiles\\Templates
+input ENUM_TIMEFRAMES ExecutionTimeframe        = PERIOD_M5;
+input ENUM_TIMEFRAMES HigherTimeframe           = PERIOD_H1;
 input bool            CaptureM1                 = true;
 input int             M1BarsBeforeEntry         = 28;
 input int             M1BarsAfterExit           = 18;
-input bool            CaptureM5                 = true;
 input int             M5BarsBeforeEntry         = 20;
 input int             M5BarsAfterExit           = 12;
-input bool            CaptureH1                 = true;
 input int             H1BarsBeforeEntry         = 12;
 input int             H1BarsAfterExit           = 8;
-input bool            AdaptiveTimeframe          = true;
-input ENUM_TIMEFRAMES FixedTimeframe             = PERIOD_M1;
 input int             MaximumCandlesInFrame     = 160;
 input int             CaptureScale              = 4;    // Prefer fewer, larger candles.
 input int             ImageWidth                = 1272;
@@ -37,7 +37,7 @@ input int             WebTimeoutMilliseconds      = 15000;
 
 const string OUTPUT_FOLDER = "TradeDeskPro";
 const string MANIFEST_FILE = "TradeDeskPro\\history.csv";
-const string CAPTURE_VERSION = "v313";
+const string CAPTURE_VERSION = "v314";
 
 bool g_syncing=false;
 datetime g_last_account_sync=0;
@@ -342,25 +342,7 @@ string TimeframeName(const ENUM_TIMEFRAMES timeframe)
 
 ENUM_TIMEFRAMES ChooseTimeframe(const datetime open_time,const datetime close_time)
   {
-   if(!AdaptiveTimeframe)
-      return(FixedTimeframe);
-
-   ENUM_TIMEFRAMES frames[12]={PERIOD_M1,PERIOD_M2,PERIOD_M3,PERIOD_M5,
-                               PERIOD_M10,PERIOD_M15,PERIOD_M30,PERIOD_H1,
-                               PERIOD_H2,PERIOD_H4,PERIOD_H8,PERIOD_D1};
-   long duration=(long)MathMax(0,(long)close_time-(long)open_time);
-   int context=(int)MathMax(0,M5BarsBeforeEntry)+(int)MathMax(0,M5BarsAfterExit)+1;
-   int limit=(int)MathMax(40,MaximumCandlesInFrame);
-   for(int i=0;i<ArraySize(frames);i++)
-     {
-      int seconds=PeriodSeconds(frames[i]);
-      if(seconds<=0)
-         continue;
-      long required=(duration+seconds-1)/seconds+context;
-      if(required<=limit)
-         return(frames[i]);
-     }
-   return(PERIOD_D1);
+   return(ExecutionTimeframe);
   }
 
 bool EnsureSeries(const string symbol,const ENUM_TIMEFRAMES timeframe,
@@ -558,7 +540,9 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
      }
 
    bool result=false;
-   ChartApplyTemplate(chart_id,TemplateName);
+   ChartSetInteger(chart_id,CHART_BRING_TO_TOP,false);
+   if(UseChartTemplate && TemplateName!="")
+      ChartApplyTemplate(chart_id,TemplateName);
    Sleep(RenderDelayMilliseconds);
    ChartSetSymbolPeriod(chart_id,record.symbol,timeframe);
    ChartSetInteger(chart_id,CHART_AUTOSCROLL,false);
@@ -670,16 +654,33 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
 
 bool CaptureTrade(const TradeRecord &record,string &screenshots,string &timeframe_name)
   {
-   string m1="",m5="",h1="";
-   bool m1_ok=(CaptureM1 && CaptureTradeAt(record,PERIOD_M1,M1BarsBeforeEntry,M1BarsAfterExit,m1));
-   bool m5_ok=(CaptureM5 && CaptureTradeAt(record,PERIOD_M5,M5BarsBeforeEntry,M5BarsAfterExit,m5));
-   bool h1_ok=(CaptureH1 && CaptureTradeAt(record,PERIOD_H1,H1BarsBeforeEntry,H1BarsAfterExit,h1));
+   string m1="",primary="",higher="";
+   bool m1_ok=(CaptureM1 && ExecutionTimeframe!=PERIOD_M1 && HigherTimeframe!=PERIOD_M1 && CaptureTradeAt(record,PERIOD_M1,M1BarsBeforeEntry,M1BarsAfterExit,m1));
+   bool primary_ok=CaptureTradeAt(record,ExecutionTimeframe,M5BarsBeforeEntry,M5BarsAfterExit,primary);
+   bool higher_ok=(HigherTimeframe==ExecutionTimeframe ? primary_ok : CaptureTradeAt(record,HigherTimeframe,H1BarsBeforeEntry,H1BarsAfterExit,higher));
    screenshots="";
    if(m1_ok) screenshots=m1;
-   if(m5_ok) screenshots+=(screenshots=="" ? "" : ";")+m5;
-   if(h1_ok) screenshots+=(screenshots=="" ? "" : ";")+h1;
-   timeframe_name="M1 / M5 / H1";
-   return(m1_ok || m5_ok || h1_ok);
+   if(primary_ok) screenshots+=(screenshots=="" ? "" : ";")+primary;
+   if(HigherTimeframe!=ExecutionTimeframe && higher_ok) screenshots+=(screenshots=="" ? "" : ";")+higher;
+   timeframe_name=TimeframeName(ExecutionTimeframe);
+   return(m1_ok || primary_ok || higher_ok);
+  }
+
+bool ExpectedScreenshotsExist(const TradeRecord &record)
+  {
+   string name=StringFormat("position_%I64u_%s_%s_context.png",record.position_id,TimeframeName(ExecutionTimeframe),CAPTURE_VERSION);
+   if(!FileIsExist(OUTPUT_FOLDER+"\\"+name,FILE_COMMON)) return(false);
+   if(HigherTimeframe!=ExecutionTimeframe)
+     {
+      name=StringFormat("position_%I64u_%s_%s_context.png",record.position_id,TimeframeName(HigherTimeframe),CAPTURE_VERSION);
+      if(!FileIsExist(OUTPUT_FOLDER+"\\"+name,FILE_COMMON)) return(false);
+     }
+   if(CaptureM1 && ExecutionTimeframe!=PERIOD_M1 && HigherTimeframe!=PERIOD_M1)
+     {
+      name=StringFormat("position_%I64u_M1_%s_context.png",record.position_id,CAPTURE_VERSION);
+      if(!FileIsExist(OUTPUT_FOLDER+"\\"+name,FILE_COMMON)) return(false);
+     }
+   return(true);
   }
 
 string JsonEscape(string value)
@@ -829,9 +830,16 @@ bool UploadScreenshot(const ulong position_id,const string filename)
    string base64_data=CharArrayToString(encoded,0,WHOLE_ARRAY,CP_UTF8);
    string upper_filename=filename;
    StringToUpper(upper_filename);
-   string frame="M5";
-   if(StringFind(upper_filename,"_H1_")>=0) frame="H1";
-   else if(StringFind(upper_filename,"_M1_")>=0) frame="M1";
+   string frame=TimeframeName(ExecutionTimeframe);
+   string prefix=StringFormat("POSITION_%I64u_",position_id);
+   int frame_start=StringFind(upper_filename,prefix);
+   if(frame_start>=0)
+     {
+      frame_start+=StringLen(prefix);
+      int frame_end=StringFind(upper_filename,"_",frame_start);
+      if(frame_end>frame_start)
+         frame=StringSubstr(upper_filename,frame_start,frame_end-frame_start);
+     }
    string payload="{\"position_id\":\""+IntegerToString((long)position_id)+
                   "\",\"timeframe\":\""+frame+"\","+AccountMetadataJSON()+",\"image_base64\":\""+base64_data+"\"}";
    string response;
@@ -844,7 +852,7 @@ bool SyncTradeToWeb(const TradeRecord &record,const string screenshots,const str
       return(false);
    // Version the local marker so a repaired/new server connection gets one safe
    // history replay. The server de-duplicates by account and position ID.
-   string marker="TDPWS313_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+   string marker="TDPWS314_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
    if(!ForceWebResync && GlobalVariableCheck(marker))
       return(true);
    string response;
@@ -923,11 +931,15 @@ void SyncHistory()
          continue;
       CalculateTradeMetrics(record,balance_snapshots);
 
-      string screenshot="",timeframe_name=TimeframeName(ChooseTimeframe(record.open_time,record.close_time));
-      if(CaptureTrade(record,screenshot,timeframe_name))
-         captured++;
-
-      SyncTradeToWeb(record,screenshot,timeframe_name);
+      string screenshot="",timeframe_name=TimeframeName(ExecutionTimeframe);
+      string marker="TDPWS314_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+      bool needs_work=(!EnableWebSync || ForceWebResync || !GlobalVariableCheck(marker) || !ExpectedScreenshotsExist(record));
+      if(needs_work)
+        {
+         if(GlobalVariableCheck(marker) && !ExpectedScreenshotsExist(record)) GlobalVariableDel(marker);
+         if(CaptureTrade(record,screenshot,timeframe_name)) captured++;
+         SyncTradeToWeb(record,screenshot,timeframe_name);
+        }
 
       FileWrite(file,record.ticket,record.position_id,record.symbol,timeframe_name,
                  record.side,record.volume,FormatTime(record.open_time),
