@@ -116,6 +116,8 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(first.get("/api/trades").json[0]["account_id"],detected[0]["id"])
             api_client=application.app.test_client()
             self.assertEqual(api_client.get("/api/trades",headers={"X-API-Key":first_key}).status_code,200)
+            self.assertEqual(api_client.post("/api/mt5/auth-check",headers={"X-API-Key":first_key}).status_code,200)
+            self.assertEqual(api_client.post("/api/mt5/auth-check",headers={"X-API-Key":"wrong-key"}).status_code,401)
             screenshot=base64.b64encode(b"\x89PNG\r\n\x1a\nwebsync-test").decode()
             uploaded=api_client.post("/api/mt5/screenshot",headers={"X-API-Key":first_key},json={"position_id":"pos-"+suffix,"timeframe":"M5","image_base64":screenshot,**mt_identity})
             self.assertEqual(uploaded.status_code,200)

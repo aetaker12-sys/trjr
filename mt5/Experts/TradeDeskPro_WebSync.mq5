@@ -1,5 +1,5 @@
 #property copyright "TradeDesk Pro"
-#property version   "3.10"
+#property version   "3.11"
 #property strict
 
 // TradeDesk Pro MT5 history exporter and context screenshot generator.
@@ -36,6 +36,7 @@ const string CAPTURE_VERSION = "v220";
 
 bool g_syncing=false;
 datetime g_last_account_sync=0;
+bool g_web_connected=false;
 
 struct TradeRecord
   {
@@ -75,11 +76,11 @@ int OnInit()
    FolderCreate(OUTPUT_FOLDER);
    FolderCreate(OUTPUT_FOLDER,FILE_COMMON);
    EventSetTimer((int)MathMax(5,SyncIntervalSeconds));
-   if(EnableWebSync && ApiKey=="")
+   if(EnableWebSync && EffectiveApiKey()=="")
       Print("TradeDesk WebSync: ApiKey is empty. Copy it from Website > Settings > WebSync.");
    if(EnableWebSync)
       Print("TradeDesk WebSync: add ",ServerURL," to Tools > Options > Expert Advisors > Allow WebRequest.");
-   if(EnableWebSync && ApiKey!="")
+   if(EnableWebSync && EffectiveApiKey()!="")
       SyncAccountToWeb();
    SyncHistory();
    return(INIT_SUCCEEDED);
@@ -92,7 +93,7 @@ void OnDeinit(const int reason)
 
 void OnTimer()
   {
-   if(EnableWebSync && ApiKey!="" && (g_last_account_sync==0 || TimeCurrent()-g_last_account_sync>=300))
+   if(EnableWebSync && EffectiveApiKey()!="" && (g_last_account_sync==0 || TimeCurrent()-g_last_account_sync>=300))
       SyncAccountToWeb();
    SyncHistory();
   }
@@ -689,23 +690,47 @@ string WebBaseURL()
    return(url);
   }
 
+string EffectiveApiKey()
+  {
+   string value=ApiKey;
+   StringTrimLeft(value);
+   StringTrimRight(value);
+   int marker=StringFind(value,"ApiKey=");
+   if(marker>=0)
+     {
+      value=StringSubstr(value,marker+7);
+      int newline=StringFind(value,"\n");
+      if(newline>=0) value=StringSubstr(value,0,newline);
+      StringReplace(value,"\r","");
+      StringTrimLeft(value);
+      StringTrimRight(value);
+     }
+   return(value);
+  }
+
 bool PostJSON(const string endpoint,const string payload,string &response)
   {
-   if(!EnableWebSync || ApiKey=="" || ServerURL=="")
+   string api_key=EffectiveApiKey();
+   if(!EnableWebSync || api_key=="" || ServerURL=="")
       return(false);
    char body[],result[];
    StringToCharArray(payload,body,0,WHOLE_ARRAY,CP_UTF8);
    if(ArraySize(body)>0)
       ArrayResize(body,ArraySize(body)-1);
    string response_headers;
-   string headers="Content-Type: application/json\r\nAccept: application/json\r\nX-API-Key: "+ApiKey+"\r\n";
+   string headers="Content-Type: application/json\r\nAccept: application/json\r\nX-API-Key: "+api_key+"\r\n";
    ResetLastError();
    int status=WebRequest("POST",WebBaseURL()+endpoint,headers,WebTimeoutMilliseconds,body,result,response_headers);
    response=CharArrayToString(result,0,WHOLE_ARRAY,CP_UTF8);
    if(status>=200 && status<300)
       return(true);
-   Print("TradeDesk WebSync: POST ",endpoint," failed. HTTP=",status,
-         " MT5 error=",GetLastError()," response=",response);
+   if(status==401)
+      Print("TradeDesk WebSync: API key rejected (HTTP 401). Copy ONLY the personal API Key from Website > Settings > WebSync and attach the Expert again.");
+   else if(status==-1)
+      Print("TradeDesk WebSync: request did not leave MT5. Check Allow WebRequest for ",WebBaseURL(),". MT5 error=",GetLastError());
+   else
+      Print("TradeDesk WebSync: POST ",endpoint," failed. HTTP=",status,
+            " MT5 error=",GetLastError()," response=",response);
    return(false);
   }
 
@@ -726,7 +751,13 @@ bool SyncAccountToWeb()
   {
    string response;
    bool ok=PostJSON("/api/mt5/connect","{"+AccountMetadataJSON()+"}",response);
-   if(ok) g_last_account_sync=TimeCurrent();
+   if(ok)
+     {
+      g_last_account_sync=TimeCurrent();
+      if(!g_web_connected) Print("TradeDesk WebSync: connected successfully to ",WebBaseURL(),".");
+      g_web_connected=true;
+     }
+   else g_web_connected=false;
    return(ok);
   }
 
@@ -798,7 +829,7 @@ bool UploadScreenshot(const ulong position_id,const string filename)
 
 bool SyncTradeToWeb(const TradeRecord &record,const string screenshots,const string timeframe_name)
   {
-   if(!EnableWebSync || ApiKey=="")
+   if(!EnableWebSync || EffectiveApiKey()=="")
       return(false);
    string marker="TDPWS_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
    if(!ForceWebResync && GlobalVariableCheck(marker))

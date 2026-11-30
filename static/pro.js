@@ -575,12 +575,16 @@ async function setupWebSyncProfile(){
     download.href="/downloads/TradeDeskPro_WebSync.ex5";download.download="TradeDeskPro_WebSync.ex5";
     download.textContent=tr("دانلود اکسپرت","Download Expert");expertActions.insertBefore(download,$("#rotateApiKey"));
   }
+  const status=$("#expertKeyStatus");
   try{
     const profile=await api("/api/profile");key.value=profile.api_key||"";$("#profileName").textContent=profile.username?`${tr("حساب","Account")}: ${profile.username}`:"";
     $("#logoutButton").hidden=!profile.multiuser;
-  }catch(error){key.value=""}
+    status.textContent=key.value?tr("کلید شخصی حساب بارگذاری شد.","Personal account key loaded."):tr("کلید حساب در دسترس نیست.","Account key is unavailable.");
+  }catch(error){key.value="";status.textContent=tr("دریافت کلید ناموفق بود؛ صفحه را تازه‌سازی کن.","Could not load the key; refresh the page.")}
   $("#toggleApiKey").onclick=()=>{key.type=key.type==="password"?"text":"password";$("#toggleApiKey").textContent=key.type==="password"?tr("نمایش","Show"):tr("پنهان","Hide")};
-  $("#copyExpertConfig").onclick=async()=>{await navigator.clipboard.writeText(`ServerURL=${$("#expertServerUrl").value}\nApiKey=${key.value}`);toast(tr("تنظیمات اکسپرت کپی شد","Expert settings copied"))};
+  $("#copyExpertUrl").onclick=async()=>{await navigator.clipboard.writeText($("#expertServerUrl").value);toast(tr("آدرس سرور کپی شد","Server URL copied"))};
+  $("#copyExpertConfig").onclick=async()=>{await navigator.clipboard.writeText(key.value);toast(tr("فقط API Key کپی شد؛ آن را در ورودی ApiKey بگذار","API Key copied; paste it into the ApiKey input"))};
+  $("#testExpertKey").onclick=async()=>{const button=$("#testExpertKey");button.disabled=true;status.textContent=tr("در حال تست کلید…","Testing key…");try{const response=await fetch("/api/mt5/auth-check",{method:"POST",headers:{"X-API-Key":key.value,"Accept":"application/json"}});const result=await response.json();if(!response.ok)throw new Error(result.error||"Invalid API key");status.innerHTML=`<b class="pos">${tr("✓ کلید معتبر است و API اکسپرت آماده است.","✓ Key is valid and the Expert API is ready.")}</b>`}catch(error){status.innerHTML=`<b class="neg">${tr("کلید رد شد؛ یک کلید جدید بساز و دوباره داخل اکسپرت قرار بده.","Key rejected; rotate it and paste the new key into the Expert.")}</b>`}finally{button.disabled=false}};
   $("#rotateApiKey").onclick=async()=>{if(!confirm(tr("کلید قبلی از کار می‌افتد. کلید جدید ساخته شود؟","The previous key will stop working. Create a new key?")))return;const result=await api("/api/profile/api-key",{method:"POST"});key.value=result.api_key;key.type="text";toast(tr("کلید جدید ساخته شد","New key created"))};
   $("#logoutButton").onclick=async()=>{await fetch("/logout",{method:"POST"});location.href="/login"};
 }

@@ -396,6 +396,15 @@ def profile():
     return jsonify(username=g.user["username"],display_name=g.user.get("display_name") or g.user["username"],email=g.user.get("email") or "",
       multiuser=True,api_key=g.user["api_key"],created_at=g.user.get("created_at"),stats={"trades":stats["trades"],"accounts":accounts_count,"active_accounts":stats["active_accounts"],"screenshots":screenshots_count})
 
+@app.post("/api/mt5/auth-check")
+def mt5_auth_check():
+    header=request.headers.get("Authorization","")
+    bearer=header[7:].strip() if header.lower().startswith("bearer ") else ""
+    api_user=user_from_api_key(request.headers.get("X-API-Key","") or bearer) if MULTIUSER_ENABLED else None
+    if MULTIUSER_ENABLED and not api_user: return jsonify(error="invalid expert API key"),401
+    if not MULTIUSER_ENABLED and not _legacy_authorized(): return jsonify(error="invalid expert API key"),401
+    return jsonify(ok=True,account=api_user["username"] if api_user else (AUTH_USER or "local"))
+
 @app.patch("/api/profile")
 def update_profile():
     if not MULTIUSER_ENABLED or not getattr(g,"user",None): return jsonify(error="user account required"),400
