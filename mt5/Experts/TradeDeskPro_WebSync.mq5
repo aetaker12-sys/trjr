@@ -1,5 +1,5 @@
 #property copyright "TradeDesk Pro"
-#property version   "3.11"
+#property version   "3.12"
 #property strict
 
 // TradeDesk Pro MT5 history exporter and context screenshot generator.
@@ -831,7 +831,9 @@ bool SyncTradeToWeb(const TradeRecord &record,const string screenshots,const str
   {
    if(!EnableWebSync || EffectiveApiKey()=="")
       return(false);
-   string marker="TDPWS_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+   // Version the local marker so a repaired/new server connection gets one safe
+   // history replay. The server de-duplicates by account and position ID.
+   string marker="TDPWS312_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
    if(!ForceWebResync && GlobalVariableCheck(marker))
       return(true);
    string response;

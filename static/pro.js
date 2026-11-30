@@ -253,7 +253,8 @@ $("#backtestForm").onsubmit=async event=>{event.preventDefault();const formData=
 function setupOnlineReplayForm(){
   const form=$("#backtestForm"),file=$("#backtestFile");if(!form||!file)return;
   file.closest("label")?.remove();
-  const submit=form.querySelector('button[type="submit"]');
+  const submit=form.querySelector('button[type="submit"],button:not([type])');
+  if(!submit)return;
   submit.insertAdjacentHTML("beforebegin",`<label>از تاریخ<input name="start_date" type="date"></label><label>تا تاریخ<input name="end_date" type="date"></label><label>تعداد کندل<select name="outputsize"><option value="500">۵۰۰</option><option value="1000" selected>۱۰۰۰</option><option value="3000">۳۰۰۰</option><option value="5000">۵۰۰۰</option></select></label><div class="replay-online-note full" id="marketDataStatus">در حال بررسی سرویس دیتای آنلاین…</div>`);
   submit.textContent="دریافت دیتا و ساخت Replay";
   const end=new Date(),start=new Date(Date.now()-30*86400000);form.elements.end_date.value=end.toISOString().slice(0,10);form.elements.start_date.value=start.toISOString().slice(0,10);
