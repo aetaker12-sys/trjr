@@ -1,5 +1,5 @@
 #property copyright "TradeDesk Pro"
-#property version   "2.20"
+#property version   "3.13"
 #property strict
 
 // TradeDesk Pro MT5 history exporter and context screenshot generator.
@@ -7,8 +7,13 @@
 // of the terminal at the original execution time.
 
 input string          TemplateName              = "TradeDeskPro_User.tpl";
+input bool            CaptureM1                 = true;
+input int             M1BarsBeforeEntry         = 28;
+input int             M1BarsAfterExit           = 18;
+input bool            CaptureM5                 = true;
 input int             M5BarsBeforeEntry         = 20;
 input int             M5BarsAfterExit           = 12;
+input bool            CaptureH1                 = true;
 input int             H1BarsBeforeEntry         = 12;
 input int             H1BarsAfterExit           = 8;
 input bool            AdaptiveTimeframe          = true;
@@ -25,7 +30,8 @@ input bool            ForceRegenerateScreenshots= false;
 
 const string OUTPUT_FOLDER = "TradeDeskPro";
 const string MANIFEST_FILE = "TradeDeskPro\\history.csv";
-const string CAPTURE_VERSION = "v220";
+const string CAPTURE_VERSION = "v313";
+bool g_force_capture_pending=false;
 
 bool g_syncing=false;
 
@@ -64,6 +70,7 @@ struct BalanceSnapshot
 
 int OnInit()
   {
+   g_force_capture_pending=ForceRegenerateScreenshots;
    FolderCreate(OUTPUT_FOLDER);
    FolderCreate(OUTPUT_FOLDER,FILE_COMMON);
    EventSetTimer((int)MathMax(5,SyncIntervalSeconds));
@@ -520,7 +527,7 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
    string filename=StringFormat("position_%I64u_%s_%s_context.png",
                                 record.position_id,timeframe_name,CAPTURE_VERSION);
    string common_path=OUTPUT_FOLDER+"\\"+filename;
-   if(!ForceRegenerateScreenshots && FileIsExist(common_path,FILE_COMMON))
+   if(!g_force_capture_pending && FileIsExist(common_path,FILE_COMMON))
      {
       screenshot=filename;
       return(true);
@@ -646,14 +653,16 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
 
 bool CaptureTrade(const TradeRecord &record,string &screenshots,string &timeframe_name)
   {
-   string m5="",h1="";
-   bool m5_ok=CaptureTradeAt(record,PERIOD_M5,M5BarsBeforeEntry,M5BarsAfterExit,m5);
-   bool h1_ok=CaptureTradeAt(record,PERIOD_H1,H1BarsBeforeEntry,H1BarsAfterExit,h1);
+   string m1="",m5="",h1="";
+   bool m1_ok=(CaptureM1 && CaptureTradeAt(record,PERIOD_M1,M1BarsBeforeEntry,M1BarsAfterExit,m1));
+   bool m5_ok=(CaptureM5 && CaptureTradeAt(record,PERIOD_M5,M5BarsBeforeEntry,M5BarsAfterExit,m5));
+   bool h1_ok=(CaptureH1 && CaptureTradeAt(record,PERIOD_H1,H1BarsBeforeEntry,H1BarsAfterExit,h1));
    screenshots="";
-   if(m5_ok) screenshots=m5;
+   if(m1_ok) screenshots=m1;
+   if(m5_ok) screenshots+=(screenshots=="" ? "" : ";")+m5;
    if(h1_ok) screenshots+=(screenshots=="" ? "" : ";")+h1;
-   timeframe_name="M5 / H1";
-   return(m5_ok || h1_ok);
+   timeframe_name="M1 / M5 / H1";
+   return(m1_ok || m5_ok || h1_ok);
   }
 
 void SyncHistory()
@@ -740,5 +749,6 @@ void SyncHistory()
 
    Print("TradeDesk Pro: exported ",exported," positions; screenshots ready ",captured,
          "; folder=Terminal\\Common\\Files\\TradeDeskPro");
+   g_force_capture_pending=false;
    g_syncing=false;
   }

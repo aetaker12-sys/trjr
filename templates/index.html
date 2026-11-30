@@ -20,16 +20,16 @@
       <small class="nav-label">فضای کاری</small>
       <button class="active" data-page="overview"><i>⌂</i><span data-fa="میزکار" data-en="Dashboard">میزکار</span></button>
       <button data-page="journal"><i>↗</i><span data-fa="ژورنال معاملات" data-en="Trade journal">ژورنال معاملات</span><em id="journalCountBadge">0</em></button>
-      <button data-page="backtest"><i>▶</i><span data-fa="بک‌تست و ری‌پلی" data-en="Backtest & replay">بک‌تست و ری‌پلی</span></button>
+      <button data-page="backtest" data-min-level="advanced"><i>▶</i><span data-fa="بک‌تست و ری‌پلی" data-en="Backtest & replay">بک‌تست و ری‌پلی</span></button>
       <small class="nav-label">بینش</small>
-      <button data-page="analytics" data-min-level="advanced"><i>⌁</i><span data-fa="مرکز تحلیل" data-en="Analysis center">مرکز تحلیل</span></button>
-      <button data-page="calendar"><i>□</i><span data-fa="تقویم معاملاتی" data-en="Trading calendar">تقویم معاملاتی</span></button>
+      <button data-page="analytics" data-min-level="professional"><i>⌁</i><span data-fa="مرکز تحلیل" data-en="Analysis center">مرکز تحلیل</span></button>
+      <button data-page="calendar" data-min-level="advanced"><i>□</i><span data-fa="تقویم معاملاتی" data-en="Trading calendar">تقویم معاملاتی</span></button>
       <button data-page="discipline"><i>◎</i><span data-fa="رفتار و ذهن" data-en="Behavior & mind">رفتار و ذهن</span></button>
       <small class="nav-label">مدیریت</small>
-      <button data-page="accounts"><i>◫</i><span data-fa="حساب‌ها و چالش" data-en="Accounts & challenge">حساب‌ها و چالش</span></button>
-      <button data-page="notes"><i>✎</i><span data-fa="یادداشت حرفه‌ای" data-en="Professional notes">یادداشت حرفه‌ای</span></button>
-      <button data-page="tools"><i>⌘</i><span data-fa="ابزارها" data-en="Tools">ابزارها</span></button>
-      <button data-page="imports"><i>⇩</i><span data-fa="مرکز ورود اطلاعات" data-en="Import center">مرکز ورود اطلاعات</span></button>
+      <button data-page="accounts" data-min-level="advanced"><i>◫</i><span data-fa="حساب‌ها و چالش" data-en="Accounts & challenge">حساب‌ها و چالش</span></button>
+      <button data-page="notes" data-min-level="advanced"><i>✎</i><span data-fa="یادداشت حرفه‌ای" data-en="Professional notes">یادداشت حرفه‌ای</span></button>
+      <button data-page="tools" data-min-level="advanced"><i>⌘</i><span data-fa="ابزارها" data-en="Tools">ابزارها</span></button>
+      <button data-page="imports" data-min-level="advanced"><i>⇩</i><span data-fa="مرکز ورود اطلاعات" data-en="Import center">مرکز ورود اطلاعات</span></button>
       <button data-page="plans" data-min-level="advanced"><i>⚑</i><span data-fa="پلن و اهداف" data-en="Plans & goals">پلن و اهداف</span></button>
       <button data-page="settings"><i>⚙</i><span data-fa="تنظیمات" data-en="Settings">تنظیمات</span></button>
     </nav>
@@ -44,8 +44,8 @@
       <div class="kpis dashboard-sortable" id="kpiGrid">
         <article class="kpi widget-card" draggable="true" data-widget="net"><span class="kpi-icon green">↗</span><label data-fa="سود و زیان خالص" data-en="Net P/L">سود و زیان خالص</label><strong id="net">$0.00</strong><small>Realized P/L</small></article>
         <article class="kpi widget-card" draggable="true" data-widget="winrate"><span class="kpi-icon blue">◎</span><label data-fa="نرخ برد" data-en="Win rate">نرخ برد</label><strong id="wr">0%</strong><small id="wins">0 معامله سودده</small></article>
-        <article class="kpi widget-card" draggable="true" data-widget="profitFactor"><span class="kpi-icon violet">×</span><label data-fa="ضریب سود" data-en="Profit factor">ضریب سود</label><strong id="pf">0.00</strong><small>Gross profit ÷ loss</small></article>
-        <article class="kpi widget-card" draggable="true" data-widget="expectancy"><span class="kpi-icon amber">≈</span><label data-fa="امید ریاضی" data-en="Expectancy">امید ریاضی</label><strong id="exp">$0.00</strong><small>Average / trade</small></article>
+        <article class="kpi widget-card" draggable="true" data-widget="profitFactor" data-min-level="advanced"><span class="kpi-icon violet">×</span><label data-fa="ضریب سود" data-en="Profit factor">ضریب سود</label><strong id="pf">0.00</strong><small>Gross profit ÷ loss</small></article>
+        <article class="kpi widget-card" draggable="true" data-widget="expectancy" data-min-level="advanced"><span class="kpi-icon amber">≈</span><label data-fa="امید ریاضی" data-en="Expectancy">امید ریاضی</label><strong id="exp">$0.00</strong><small>Average / trade</small></article>
         <article class="kpi widget-card advanced-only" draggable="true" data-widget="averageR"><span class="kpi-icon teal">R</span><label>Average R</label><strong id="avgR">0R</strong><small>Risk-adjusted</small></article>
         <article class="kpi widget-card professional-only" draggable="true" data-widget="drawdown"><span class="kpi-icon red">↓</span><label data-fa="حداکثر افت" data-en="Max drawdown">حداکثر افت</label><strong id="drawdown">$0</strong><small>Peak-to-trough</small></article>
       </div>
@@ -86,6 +86,6 @@
   <div id="imageViewer" class="image-viewer"><button class="iconbtn image-close" onclick="closeImageViewer()">×</button><button class="outline image-size" id="imageSizeToggle">اندازه واقعی</button><img id="imageViewerImg" alt="Trade screenshot"></div>
   <div id="toast" class="toast" role="status"></div>
   <script src="/static/app.js"></script>
-  <script src="/static/pro.js?v=312"></script>
+  <script src="/static/pro.js?v=313"></script>
 </body>
 </html>

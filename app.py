@@ -7,7 +7,7 @@ from pathlib import Path
 from contextlib import contextmanager
 from dotenv import load_dotenv
 from html.parser import HTMLParser
-import sqlite3, os, csv, io, hmac, shutil, json, hashlib, re, math, secrets, mimetypes, base64, binascii
+import sqlite3, os, csv, io, hmac, shutil, json, hashlib, re, math, secrets, mimetypes, base64, binascii, time, threading
 import urllib.request, urllib.parse, urllib.error
 
 try:
@@ -39,6 +39,10 @@ ALLOW_REGISTRATION=os.environ.get("TRADEDESK_ALLOW_REGISTRATION","false").lower(
 REGISTRATION_CODE=os.environ.get("TRADEDESK_REGISTRATION_CODE","")
 TWELVE_DATA_API_KEY=os.environ.get("TRADEDESK_TWELVE_DATA_API_KEY","").strip()
 ALLOWED_ORIGINS={item.strip().rstrip("/") for item in os.environ.get("TRADEDESK_ALLOWED_ORIGINS","").split(",") if item.strip()}
+INITIALIZED_DATABASES=set()
+DATABASE_INIT_LOCK=threading.Lock()
+MARKET_CACHE={}
+MARKET_CACHE_LOCK=threading.Lock()
 if bool(AUTH_USER) != bool(AUTH_PASSWORD):
     raise RuntimeError("TRADEDESK_USERNAME and TRADEDESK_PASSWORD must be set together")
 if ENVIRONMENT == "production" and AUTH_ENABLED and not (AUTH_USER and AUTH_PASSWORD):
@@ -143,6 +147,7 @@ def require_authentication():
         set_request_user(None)
         if not public and not _legacy_authorized():
             return Response("Authentication required",401,{"WWW-Authenticate":'Basic realm="TradeDesk Pro", charset="UTF-8"'})
+    ensure_current_database()
     origin=request.headers.get("Origin")
     if request.method in ("POST","PUT","PATCH","DELETE") and origin:
         fetch_site=request.headers.get("Sec-Fetch-Site","").strip().lower()
@@ -338,6 +343,17 @@ def init():
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_mt5_account_position_unique ON trades(account_id,position_id) WHERE source='MT5' AND COALESCE(position_id,'')<>''")
 init_identity_store()
 init()
+INITIALIZED_DATABASES.add(str(DB))
+
+def ensure_current_database():
+    """Initialize each user's isolated database once per application worker."""
+    database=str(current_storage("db"))
+    if database in INITIALIZED_DATABASES:
+        return
+    with DATABASE_INIT_LOCK:
+        if database not in INITIALIZED_DATABASES:
+            init()
+            INITIALIZED_DATABASES.add(database)
 def rowdict(r): return dict(r)
 
 def now_iso(): return datetime.now().isoformat(timespec="seconds")
@@ -1344,6 +1360,70 @@ def fetch_online_candles(symbol,timeframe,start_date="",end_date="",outputsize=1
     candles=_validate_candles([{"time":x.get("datetime"),"open":x.get("open"),"high":x.get("high"),"low":x.get("low"),"close":x.get("close"),"volume":x.get("volume",0)} for x in values])
     candles.sort(key=lambda item:item["time"])
     return candles,{"provider":"Twelve Data","provider_symbol":params["symbol"],"interval":params["interval"]}
+
+def _market_cache_get(key,max_age):
+    with MARKET_CACHE_LOCK:
+        item=MARKET_CACHE.get(key)
+        return item[1] if item and time.monotonic()-item[0] <= max_age else None
+
+def _market_cache_set(key,value):
+    with MARKET_CACHE_LOCK: MARKET_CACHE[key]=(time.monotonic(),value)
+    return value
+
+def _twelve_json(endpoint,params):
+    if not TWELVE_DATA_API_KEY:
+        raise RuntimeError("Twelve Data is not configured")
+    url="https://api.twelvedata.com/"+endpoint+"?"+urllib.parse.urlencode(params)
+    request_object=urllib.request.Request(url,headers={"Accept":"application/json","Authorization":"apikey "+TWELVE_DATA_API_KEY,"User-Agent":"TradeDeskPro/3.13"})
+    try:
+        with urllib.request.urlopen(request_object,timeout=15) as response:
+            payload=json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError,TimeoutError,json.JSONDecodeError) as exc:
+        raise RuntimeError("market data provider is temporarily unavailable") from exc
+    if isinstance(payload,dict) and payload.get("status")=="error":
+        raise RuntimeError(str(payload.get("message") or "market data request failed"))
+    return payload
+
+@app.get("/api/market-watch/search")
+def market_watch_search():
+    query=str(request.args.get("q") or "").strip()[:40]
+    if len(query)<1: return jsonify([])
+    key=("search",query.upper()); cached=_market_cache_get(key,600)
+    if cached is not None: return jsonify(cached)
+    try: payload=_twelve_json("symbol_search",{"symbol":query,"outputsize":20})
+    except RuntimeError as exc: return jsonify(error=str(exc)),503
+    rows=payload.get("data",[]) if isinstance(payload,dict) else []
+    result=[]; seen=set()
+    for row in rows:
+        symbol=str(row.get("symbol") or "").strip()
+        instrument=str(row.get("instrument_name") or row.get("name") or symbol).strip()
+        exchange=str(row.get("exchange") or row.get("country") or "").strip()
+        if not symbol or symbol in seen: continue
+        seen.add(symbol); result.append({"symbol":symbol,"name":instrument,"exchange":exchange,"type":str(row.get("instrument_type") or "")})
+    return jsonify(_market_cache_set(key,result[:12]))
+
+@app.get("/api/market-watch/quotes")
+def market_watch_quotes():
+    raw=[part.strip() for part in str(request.args.get("symbols") or "").split(",") if part.strip()]
+    symbols=[]
+    for symbol in raw:
+        normalized=twelve_data_symbol(symbol)
+        if normalized not in symbols: symbols.append(normalized)
+    symbols=symbols[:10]
+    if not symbols: return jsonify([])
+    key=("quotes",tuple(symbols)); cached=_market_cache_get(key,30)
+    if cached is not None: return jsonify(cached)
+    try: payload=_twelve_json("quote",{"symbol":",".join(symbols)})
+    except RuntimeError as exc: return jsonify(error=str(exc)),503
+    candidates=[]
+    if isinstance(payload,dict) and "symbol" in payload: candidates=[payload]
+    elif isinstance(payload,dict): candidates=[value for value in payload.values() if isinstance(value,dict) and value.get("symbol")]
+    result=[]
+    for row in candidates:
+        close=to_float(row.get("close") or row.get("price")); previous=to_float(row.get("previous_close")); change=to_float(row.get("change"),close-previous if previous else 0)
+        percent=to_float(row.get("percent_change"),change*100/previous if previous else 0)
+        result.append({"symbol":row.get("symbol"),"name":row.get("name") or row.get("instrument_name") or row.get("symbol"),"exchange":row.get("exchange") or "","price":close,"change":change,"percent_change":percent,"high":to_float(row.get("high")),"low":to_float(row.get("low")),"currency":row.get("currency") or "","datetime":row.get("datetime") or ""})
+    return jsonify(_market_cache_set(key,result))
 
 @app.get("/api/market-data/status")
 def market_data_status():

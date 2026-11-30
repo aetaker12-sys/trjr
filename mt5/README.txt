@@ -34,7 +34,8 @@ Useful inputs
 - M5BarsBeforeEntry / M5BarsAfterExit: execution-view context.
 - H1BarsBeforeEntry / H1BarsAfterExit: structure-view context.
 - CaptureScale: defaults to 4 for larger candles and zooms out only when the requested context does not fit.
-- ForceRegenerateScreenshots: set true for one synchronization cycle if existing v2.2 images must be rebuilt, then set it back to false.
+- CaptureM1 / CaptureM5 / CaptureH1: choose the three context frames sent for every closed position.
+- ForceRegenerateScreenshots: one-shot rebuild on attach. It automatically stops forcing after the first synchronization pass.
 - MaximumPositions / HistoryDays: limit history processing time.
 
 Output
