@@ -1,5 +1,5 @@
 #property copyright "TradeDesk Pro"
-#property version   "3.14"
+#property version   "3.15"
 #property strict
 
 // TradeDesk Pro MT5 history exporter and context screenshot generator.
@@ -7,25 +7,36 @@
 // of the terminal at the original execution time.
 
 input group "Screenshot context"
-input bool            UseChartTemplate          = false;
-input string          TemplateName              = ""; // Any template from Profiles\\Templates
+enum ENUM_TDP_TEMPLATE
+  {
+   TEMPLATE_NONE=0,              // No template
+   TEMPLATE_CURRENT_CHART=1,     // Use the chart where the Expert is attached
+   TEMPLATE_TRADEDESK_USER=2,    // TradeDeskPro_User.tpl
+   TEMPLATE_USER_1=3,            // UserTemplate1.tpl
+   TEMPLATE_USER_2=4,            // UserTemplate2.tpl
+   TEMPLATE_USER_3=5,            // UserTemplate3.tpl
+   TEMPLATE_USER_4=6,            // UserTemplate4.tpl
+   TEMPLATE_USER_5=7             // UserTemplate5.tpl
+  };
+input ENUM_TDP_TEMPLATE TemplatePreset          = TEMPLATE_NONE;
 input ENUM_TIMEFRAMES ExecutionTimeframe        = PERIOD_M5;
 input ENUM_TIMEFRAMES HigherTimeframe           = PERIOD_H1;
 input bool            CaptureM1                 = true;
-input int             M1BarsBeforeEntry         = 28;
-input int             M1BarsAfterExit           = 18;
-input int             M5BarsBeforeEntry         = 20;
-input int             M5BarsAfterExit           = 12;
+input int             M1BarsBeforeEntry         = 56;
+input int             M1BarsAfterExit           = 30;
+input int             M5BarsBeforeEntry         = 40;
+input int             M5BarsAfterExit           = 22;
 input int             H1BarsBeforeEntry         = 12;
 input int             H1BarsAfterExit           = 8;
 input int             MaximumCandlesInFrame     = 160;
-input int             CaptureScale              = 4;    // Prefer fewer, larger candles.
+input int             CaptureScale              = 2;    // M1/M5: wider context like v3.11.
 input int             ImageWidth                = 1272;
 input int             ImageHeight               = 585;
 input int             RenderDelayMilliseconds   = 700;
 input int             SyncIntervalSeconds       = 30;
 input int             HistoryDays               = 3650;
 input int             MaximumPositions          = 250;
+input int             MaximumScreenshotSetsPerCycle = 2; // Keep terminal responsive.
 input bool            ForceRegenerateScreenshots= false;
 input group "TradeDesk WebSync"
 input bool            EnableWebSync              = true;
@@ -37,7 +48,7 @@ input int             WebTimeoutMilliseconds      = 15000;
 
 const string OUTPUT_FOLDER = "TradeDeskPro";
 const string MANIFEST_FILE = "TradeDeskPro\\history.csv";
-const string CAPTURE_VERSION = "v314";
+const string CAPTURE_VERSION = "v315";
 
 bool g_syncing=false;
 datetime g_last_account_sync=0;
@@ -82,14 +93,16 @@ int OnInit()
    g_force_capture_pending=ForceRegenerateScreenshots;
    FolderCreate(OUTPUT_FOLDER);
    FolderCreate(OUTPUT_FOLDER,FILE_COMMON);
+   if(TemplatePreset==TEMPLATE_CURRENT_CHART && !ChartSaveTemplate(0,"TradeDeskPro_Current.tpl"))
+      Print("TradeDesk Pro: could not save the current chart template. error=",GetLastError());
    EventSetTimer((int)MathMax(5,SyncIntervalSeconds));
    if(EnableWebSync && EffectiveApiKey()=="")
       Print("TradeDesk WebSync: ApiKey is empty. Copy it from Website > Settings > WebSync.");
    if(EnableWebSync)
       Print("TradeDesk WebSync: add ",ServerURL," to Tools > Options > Expert Advisors > Allow WebRequest.");
-   if(EnableWebSync && EffectiveApiKey()!="")
-      SyncAccountToWeb();
-   SyncHistory();
+   // Network and screenshot work starts from OnTimer so attaching the Expert
+   // never blocks the user's chart or immediately opens capture charts.
+   Print("TradeDesk WebSync: background synchronization is scheduled.");
    return(INIT_SUCCEEDED);
   }
 
@@ -345,6 +358,18 @@ ENUM_TIMEFRAMES ChooseTimeframe(const datetime open_time,const datetime close_ti
    return(ExecutionTimeframe);
   }
 
+string SelectedTemplateName()
+  {
+   if(TemplatePreset==TEMPLATE_CURRENT_CHART) return("TradeDeskPro_Current.tpl");
+   if(TemplatePreset==TEMPLATE_TRADEDESK_USER) return("TradeDeskPro_User.tpl");
+   if(TemplatePreset==TEMPLATE_USER_1) return("UserTemplate1.tpl");
+   if(TemplatePreset==TEMPLATE_USER_2) return("UserTemplate2.tpl");
+   if(TemplatePreset==TEMPLATE_USER_3) return("UserTemplate3.tpl");
+   if(TemplatePreset==TEMPLATE_USER_4) return("UserTemplate4.tpl");
+   if(TemplatePreset==TEMPLATE_USER_5) return("UserTemplate5.tpl");
+   return("");
+  }
+
 bool EnsureSeries(const string symbol,const ENUM_TIMEFRAMES timeframe,
                   const datetime from_time,const datetime to_time)
   {
@@ -541,8 +566,9 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
 
    bool result=false;
    ChartSetInteger(chart_id,CHART_BRING_TO_TOP,false);
-   if(UseChartTemplate && TemplateName!="")
-      ChartApplyTemplate(chart_id,TemplateName);
+   string template_name=SelectedTemplateName();
+   if(template_name!="")
+      ChartApplyTemplate(chart_id,template_name);
    Sleep(RenderDelayMilliseconds);
    ChartSetSymbolPeriod(chart_id,record.symbol,timeframe);
    ChartSetInteger(chart_id,CHART_AUTOSCROLL,false);
@@ -852,7 +878,7 @@ bool SyncTradeToWeb(const TradeRecord &record,const string screenshots,const str
       return(false);
    // Version the local marker so a repaired/new server connection gets one safe
    // history replay. The server de-duplicates by account and position ID.
-   string marker="TDPWS314_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+   string marker="TDPWS315_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
    if(!ForceWebResync && GlobalVariableCheck(marker))
       return(true);
    string response;
@@ -923,7 +949,7 @@ void SyncHistory()
               "setup","session","source","trade_status","screenshot");
 
    int first=(int)MathMax(0,ArraySize(positions)-MathMax(1,MaximumPositions));
-   int exported=0,captured=0;
+   int exported=0,captured=0,processed_sets=0;
    for(int i=first;i<ArraySize(positions);i++)
      {
       TradeRecord record;
@@ -932,13 +958,18 @@ void SyncHistory()
       CalculateTradeMetrics(record,balance_snapshots);
 
       string screenshot="",timeframe_name=TimeframeName(ExecutionTimeframe);
-      string marker="TDPWS314_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+      string marker="TDPWS315_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
       bool needs_work=(!EnableWebSync || ForceWebResync || !GlobalVariableCheck(marker) || !ExpectedScreenshotsExist(record));
       if(needs_work)
         {
-         if(GlobalVariableCheck(marker) && !ExpectedScreenshotsExist(record)) GlobalVariableDel(marker);
-         if(CaptureTrade(record,screenshot,timeframe_name)) captured++;
-         SyncTradeToWeb(record,screenshot,timeframe_name);
+         int cycle_limit=(int)MathMax(1,MaximumScreenshotSetsPerCycle);
+         if(processed_sets<cycle_limit)
+           {
+            if(GlobalVariableCheck(marker) && !ExpectedScreenshotsExist(record)) GlobalVariableDel(marker);
+            if(CaptureTrade(record,screenshot,timeframe_name)) captured++;
+            SyncTradeToWeb(record,screenshot,timeframe_name);
+            processed_sets++;
+           }
         }
 
       FileWrite(file,record.ticket,record.position_id,record.symbol,timeframe_name,

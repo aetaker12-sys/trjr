@@ -2,6 +2,7 @@ from flask import Flask, Response, render_template, request, jsonify, send_file,
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
+from markupsafe import escape
 from datetime import datetime, date, timedelta
 from pathlib import Path
 from contextlib import contextmanager
@@ -1366,7 +1367,7 @@ def fetch_online_candles(symbol,timeframe,start_date="",end_date="",outputsize=1
     values=payload["values"]
     candles=_validate_candles([{"time":x.get("datetime"),"open":x.get("open"),"high":x.get("high"),"low":x.get("low"),"close":x.get("close"),"volume":x.get("volume",0)} for x in values])
     candles.sort(key=lambda item:item["time"])
-    return candles,{"provider":"Twelve Data","provider_symbol":params["symbol"],"interval":params["interval"]}
+    return candles,{"provider":"Online Market Data","provider_symbol":params["symbol"],"interval":params["interval"]}
 
 def _market_cache_get(key,max_age):
     with MARKET_CACHE_LOCK:
@@ -1379,7 +1380,7 @@ def _market_cache_set(key,value):
 
 def _twelve_json(endpoint,params):
     if not TWELVE_DATA_API_KEY:
-        raise RuntimeError("Twelve Data is not configured")
+        raise RuntimeError("Online market data is not configured")
     url="https://api.twelvedata.com/"+endpoint+"?"+urllib.parse.urlencode(params)
     request_object=urllib.request.Request(url,headers={"Accept":"application/json","Authorization":"apikey "+TWELVE_DATA_API_KEY,"User-Agent":"TradeDeskPro/3.13"})
     try:
@@ -1627,5 +1628,32 @@ def export_csv():
     else: w.writerow(["No trades"])
     mem=io.BytesIO(("\ufeff"+out.getvalue()).encode("utf-8")); mem.seek(0)
     return send_file(mem,mimetype="text/csv",as_attachment=True,download_name="tradedesk_trades.csv")
+
+@app.get("/api/review-report")
+def review_report():
+    period=request.args.get("period","month"); symbol=clean_symbol(request.args.get("symbol","")); include_images=request.args.get("images","1") in ("1","true","yes")
+    days={"week":7,"month":30,"quarter":90}.get(period,36500); cutoff=(datetime.now()-timedelta(days=days)).isoformat(timespec="seconds")
+    sql="SELECT * FROM trades WHERE deleted_at IS NULL AND COALESCE(close_time,open_time,created_at)>=?"; args=[cutoff]
+    if symbol: sql+=" AND symbol=?"; args.append(symbol)
+    sql+=" ORDER BY COALESCE(close_time,open_time,created_at) DESC"
+    with conn() as c:
+        rows=[rowdict(x) for x in c.execute(sql,args).fetchall()]
+        for trade in rows:
+            trade["notes"]=[rowdict(x) for x in c.execute("SELECT category,body,created_at FROM trade_notes WHERE trade_id=? ORDER BY id",(trade["id"],)).fetchall()]
+            trade["shots"]=[rowdict(x) for x in c.execute("SELECT filename,caption FROM trade_screenshots WHERE trade_id=? ORDER BY id",(trade["id"],)).fetchall()] if include_images else []
+    net=lambda t: to_float(t.get("profit"))+to_float(t.get("commission"))+to_float(t.get("swap")); total=sum(net(t) for t in rows); wins=sum(net(t)>0 for t in rows); losses=sum(net(t)<0 for t in rows)
+    cards=f'<div class="cards"><b>Trades<br>{len(rows)}</b><b>Net P/L<br>{total:.2f}</b><b>Win rate<br>{(wins/len(rows)*100 if rows else 0):.1f}%</b><b>W / L<br>{wins} / {losses}</b></div>'
+    blocks=[]
+    for trade in rows:
+        notes="".join(f'<p><strong>{escape(n.get("category") or "Note")}:</strong> {escape(n.get("body") or "")}</p>' for n in trade["notes"])
+        images=[]
+        for shot in trade["shots"]:
+            path=current_storage("screenshots")/secure_filename(Path(shot["filename"]).name)
+            if path.is_file():
+                mime=mimetypes.guess_type(path.name)[0] or "image/png"; images.append(f'<img src="data:{mime};base64,{base64.b64encode(path.read_bytes()).decode()}" alt="Trade chart">')
+        blocks.append(f'''<article><header><h2>{escape(trade.get("symbol") or "—")} · {escape(trade.get("side") or "—")}</h2><strong class="{'pos' if net(trade)>=0 else 'neg'}">{net(trade):.2f}</strong></header><div class="meta">{escape(trade.get("close_time") or trade.get("open_time") or "—")} · {escape(trade.get("timeframe") or "—")} · {escape(trade.get("setup") or "No setup")}</div><p>{escape(trade.get("entry_reason") or trade.get("thesis") or "")}</p><p><b>Review:</b> {escape(trade.get("review") or "—")}</p>{notes}<div class="shots">{''.join(images)}</div></article>''')
+    auto_print="<script>addEventListener('load',()=>print())</script>" if request.args.get("print")=="1" else ""
+    doc=f'''<!doctype html><html dir="rtl"><head><meta charset="utf-8"><title>TradeDesk Review</title><style>body{{font:14px Arial;background:#f4f1ed;color:#24201d;max-width:1000px;margin:auto;padding:28px}}.cards{{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}}.cards b,article{{background:white;border:1px solid #d8cabe;border-radius:12px;padding:14px}}article{{margin-top:12px}}header{{display:flex;justify-content:space-between}}h2{{margin:0}}.meta{{color:#786b61;margin:8px 0}}.pos{{color:#17815a}}.neg{{color:#b43e42}}.shots{{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}}img{{width:100%;border-radius:8px}}@media print{{body{{padding:0;background:white}}article{{break-inside:avoid}}}}</style></head><body><h1>TradeDesk Professional Review</h1><p>{escape(period)} · {escape(symbol or 'All symbols')}</p>{cards}{''.join(blocks)}{auto_print}</body></html>'''
+    response=Response(doc,mimetype="text/html");response.headers["Content-Disposition"]="attachment; filename=tradedesk-review.html" if request.args.get("download")=="1" else "inline";return response
 if __name__=="__main__":
     app.run(host=os.environ.get("HOST","0.0.0.0"),port=int(os.environ.get("PORT","5050")),debug=False)

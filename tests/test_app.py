@@ -144,7 +144,7 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(created.status_code,200)
             self.assertEqual(created.json["candles"],40)
             run=self.client.get(f"/api/backtests/{created.json['id']}",headers=self.basic_header()).json
-            self.assertEqual(run["data_source"],"Twelve Data")
+            self.assertEqual(run["data_source"],"Online Market Data")
         finally:
             application.TWELVE_DATA_API_KEY=original
 
