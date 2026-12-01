@@ -1,8 +1,9 @@
-const CACHE = "tradedesk-static-v18-v315";
+const CACHE = "tradedesk-static-v20";
 const STATIC_ASSETS = [
   "/static/style.css",
   "/static/app.js",
   "/static/pro.js",
+  "/static/admin.js",
   "/static/deer.png",
   "/static/icon.svg",
   "/static/manifest.webmanifest"

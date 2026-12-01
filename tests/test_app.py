@@ -95,6 +95,38 @@ class DeploymentTests(unittest.TestCase):
         finally:
             application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION=original
 
+    def test_admin_panel_lists_users_without_exposing_secrets(self):
+        original=(application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION,application.REGISTRATION_CODE,application.app.secret_key)
+        application.MULTIUSER_ENABLED=True; application.ALLOW_REGISTRATION=True; application.REGISTRATION_CODE=""; application.app.secret_key="test-admin-session-secret"
+        try:
+            suffix=uuid.uuid4().hex[:8]
+            member=application.app.test_client()
+            registered=member.post("/register",data={
+              "username":"member"+suffix,"display_name":"Test Member","email":f"member-{suffix}@example.com",
+              "password":"strong-password-123","confirmation":"strong-password-123"
+            })
+            self.assertEqual(registered.status_code,302)
+            self.assertEqual(member.get("/admin").status_code,403)
+            self.assertEqual(member.get("/api/admin/users").status_code,403)
+
+            admin=application.app.test_client()
+            logged_in=admin.post("/login",data={"username":"test-user","password":"test-password"})
+            self.assertEqual(logged_in.status_code,302)
+            self.assertEqual(admin.get("/admin").status_code,200)
+            response=admin.get("/api/admin/users")
+            self.assertEqual(response.status_code,200)
+            users=response.json["users"]
+            created=next(user for user in users if user["username"]=="member"+suffix)
+            self.assertEqual(created["email"],f"member-{suffix}@example.com")
+            self.assertEqual(created["display_name"],"Test Member")
+            self.assertTrue(created["registration_ip"])
+            serialized=json.dumps(response.json)
+            self.assertNotIn("password_hash",serialized)
+            self.assertNotIn("api_key",serialized)
+            self.assertNotIn("data_key",serialized)
+        finally:
+            application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION,application.REGISTRATION_CODE,application.app.secret_key=original
+
     def test_multiuser_registration_isolates_data_and_websync_keys(self):
         original=(application.MULTIUSER_ENABLED,application.ALLOW_REGISTRATION,application.REGISTRATION_CODE,application.app.secret_key)
         application.MULTIUSER_ENABLED=True; application.ALLOW_REGISTRATION=True; application.REGISTRATION_CODE=""; application.app.secret_key="test-session-secret"

@@ -84,6 +84,7 @@ TRADEDESK_MULTIUSER_ENABLED=true
 TRADEDESK_ALLOW_REGISTRATION=true
 TRADEDESK_SECRET_KEY=یک-رشته-تصادفی-حداقل-۶۴-کاراکتری
 TRADEDESK_REGISTRATION_CODE=کد-دعوت-خصوصی
+TRADEDESK_ADMIN_USERS=نام-کاربری-مالک
 TRADEDESK_TWELVE_DATA_API_KEY=کلید-سرویس-Twelve-Data
 ```
 
@@ -91,13 +92,17 @@ TRADEDESK_TWELVE_DATA_API_KEY=کلید-سرویس-Twelve-Data
 
 بعد از اولین ثبت‌نام موفق می‌توانید `TRADEDESK_ALLOW_REGISTRATION=false` کنید و دوباره Reload بزنید تا ساخت حساب جدید بسته شود. کد دعوت و ثبت‌نام آزاد را دائماً روشن نگذارید.
 
+### پنل مدیریت کاربران
+
+حساب‌های موجود در `TRADEDESK_ADMIN_USERS` به مسیر `/admin` دسترسی دارند. اگر این متغیر تنظیم نشود، حساب `TRADEDESK_USERNAME` مدیر اصلی خواهد بود. پنل، ایمیل و اطلاعات ثبت‌نام، آخرین ورود، تعداد حساب‌های متا، معاملات و تصاویر هر کاربر را نمایش می‌دهد؛ رمز عبور، هش رمز، API Key و کلید دیتابیس هرگز از API مدیریت خارج نمی‌شوند.
+
 ### اتصال اکسپرت WebSync
 
 1. فایل `mt5/Experts/TradeDeskPro_WebSync.ex5` را در `MQL5/Experts` قرار دهید.
 2. کاربر در سایت به `تنظیمات → اتصال اکسپرت WebSync` می‌رود و Server URL و API Key شخصی خودش را برمی‌دارد.
 3. این دو مقدار را در ورودی‌های اکسپرت قرار می‌دهد.
 4. در MT5 از مسیر `Tools → Options → Expert Advisors` گزینه WebRequest را فعال و فقط origin سایت، مثلاً `https://aminmrp.pythonanywhere.com`، اضافه می‌کند.
-5. اکسپرت معاملات بسته‌شده و تصاویر M5/H1 را مستقیم با HTTPS ارسال می‌کند. ارسال مجدد همان Position ID معامله تکراری نمی‌سازد.
+5. اکسپرت معاملات بسته‌شده و تصاویر M1/M5/H1 را مستقیم با HTTPS ارسال می‌کند. ارسال مجدد همان Position ID معامله تکراری نمی‌سازد.
 
 هر API Key فقط به دیتابیس صاحب همان حساب دسترسی دارد. ساخت کلید جدید در تنظیمات، کلید قبلی را فوراً از کار می‌اندازد. کلید را در پیام عمومی، تصویر یا مخزن Git قرار ندهید.
 

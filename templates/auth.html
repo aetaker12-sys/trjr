@@ -42,7 +42,9 @@
       <div class="auth-pane {{ 'active' if mode == 'register' else '' }}" data-auth-pane="register">
         <span class="eyebrow">NEW HUNT</span><h2>ساخت فضای شخصی</h2><p>دیتابیس، تصاویر و کلید اکسپرت مستقلی برایت ساخته می‌شود.</p>
         <form method="post" action="/register" class="form auth-form">
-          <label>نام کاربری یا ایمیل<input name="username" autocomplete="username" minlength="3" maxlength="80" required placeholder="trader@example.com"></label>
+          <label>نام نمایشی<input name="display_name" autocomplete="name" maxlength="80" value="{{ request.form.get('display_name','') }}" placeholder="نام معامله‌گر"></label>
+          <label>ایمیل<input name="email" type="email" autocomplete="email" maxlength="160" value="{{ request.form.get('email','') }}" required placeholder="trader@example.com"></label>
+          <label>نام کاربری<input name="username" autocomplete="username" minlength="3" maxlength="80" value="{{ request.form.get('username','') }}" required placeholder="trader_name"></label>
           {% if invite_required %}<label>کد دعوت<input name="invite_code" autocomplete="one-time-code" required></label>{% endif %}
           <label>رمز عبور<input name="password" type="password" autocomplete="new-password" minlength="10" required placeholder="حداقل ۱۰ کاراکتر"></label>
           <label>تکرار رمز عبور<input name="confirmation" type="password" autocomplete="new-password" minlength="10" required></label>

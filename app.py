@@ -38,6 +38,7 @@ AUTH_ENABLED=os.environ.get("TRADEDESK_AUTH_ENABLED","true" if ENVIRONMENT=="pro
 MULTIUSER_ENABLED=os.environ.get("TRADEDESK_MULTIUSER_ENABLED","false").lower() in ("1","true","yes","on")
 ALLOW_REGISTRATION=os.environ.get("TRADEDESK_ALLOW_REGISTRATION","false").lower() in ("1","true","yes","on")
 REGISTRATION_CODE=os.environ.get("TRADEDESK_REGISTRATION_CODE","")
+ADMIN_USERS={item.strip().lower() for item in os.environ.get("TRADEDESK_ADMIN_USERS",AUTH_USER).split(",") if item.strip()}
 TWELVE_DATA_API_KEY=os.environ.get("TRADEDESK_TWELVE_DATA_API_KEY","").strip()
 ALLOWED_ORIGINS={item.strip().rstrip("/") for item in os.environ.get("TRADEDESK_ALLOWED_ORIGINS","").split(",") if item.strip()}
 INITIALIZED_DATABASES=set()
@@ -95,11 +96,18 @@ def init_identity_store():
           password_hash TEXT NOT NULL, api_key TEXT UNIQUE NOT NULL, data_key TEXT UNIQUE NOT NULL,
           created_at TEXT NOT NULL, active INTEGER DEFAULT 1)""")
         user_columns={row[1] for row in c.execute("PRAGMA table_info(users)").fetchall()}
-        for name,decl in {"display_name":"TEXT DEFAULT ''","email":"TEXT DEFAULT ''","updated_at":"TEXT DEFAULT ''"}.items():
+        for name,decl in {
+          "display_name":"TEXT DEFAULT ''","email":"TEXT DEFAULT ''","updated_at":"TEXT DEFAULT ''",
+          "is_admin":"INTEGER DEFAULT 0","registration_ip":"TEXT DEFAULT ''",
+          "registration_user_agent":"TEXT DEFAULT ''","last_login_at":"TEXT DEFAULT ''",
+          "last_login_ip":"TEXT DEFAULT ''"
+        }.items():
             if name not in user_columns: c.execute(f"ALTER TABLE users ADD COLUMN {name} {decl}")
         if AUTH_USER and AUTH_PASSWORD and not c.execute("SELECT 1 FROM users WHERE username=?",(AUTH_USER,)).fetchone():
             c.execute("INSERT INTO users(username,password_hash,api_key,data_key,created_at) VALUES(?,?,?,?,?)",
               (AUTH_USER,generate_password_hash(AUTH_PASSWORD),API_TOKEN or secrets.token_urlsafe(32),"legacy",datetime.now().isoformat(timespec="seconds")))
+        for admin_username in ADMIN_USERS:
+            c.execute("UPDATE users SET is_admin=1 WHERE LOWER(username)=?",(admin_username,))
 
 def user_locations(user):
     if not user or user["data_key"]=="legacy":
@@ -363,14 +371,46 @@ def valid_username(value):
     value=str(value or "").strip()
     return value if 3<=len(value)<=80 and re.fullmatch(r"[A-Za-z0-9_.@+-]+",value) else ""
 
+def client_ip():
+    if os.environ.get("TRADEDESK_TRUST_PROXY","").lower() in ("1","true","yes"):
+        forwarded=request.headers.get("X-Forwarded-For","").split(",",1)[0].strip()
+        if forwarded: return forwarded[:80]
+    return str(request.remote_addr or "")[:80]
+
+def request_is_admin():
+    user=getattr(g,"user",None)
+    return bool(MULTIUSER_ENABLED and user and int(user.get("is_admin") or 0)==1)
+
+def user_activity_stats(user):
+    database=DB if user.get("data_key")=="legacy" else DATA_DIR/"users"/str(user.get("data_key") or "")/"tradedesk_pro.db"
+    result={"trades":0,"accounts":0,"screenshots":0,"last_mt5_sync":""}
+    if not database.is_file(): return result
+    try:
+        with sqlite3.connect(database,timeout=5) as database_conn:
+            tables={row[0] for row in database_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "trades" in tables:
+                result["trades"]=database_conn.execute("SELECT COUNT(*) FROM trades WHERE COALESCE(deleted_at,0)=0").fetchone()[0]
+            if "accounts" in tables:
+                result["accounts"]=database_conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
+                sync_row=database_conn.execute("SELECT MAX(COALESCE(last_sync_at,'')) FROM accounts").fetchone()
+                result["last_mt5_sync"]=(sync_row[0] or "") if sync_row else ""
+            if "trade_screenshots" in tables:
+                result["screenshots"]=database_conn.execute("SELECT COUNT(*) FROM trade_screenshots").fetchone()[0]
+    except sqlite3.Error:
+        result["unavailable"]=True
+    return result
+
 @app.route("/login",methods=["GET","POST"])
 def login():
     if not MULTIUSER_ENABLED: return redirect(url_for("home"))
     error=""
     if request.method=="POST":
         username=valid_username(request.form.get("username")); password=request.form.get("password","")
-        with identity_conn() as c: user=c.execute("SELECT * FROM users WHERE username=? AND active=1",(username,)).fetchone() if username else None
+        with identity_conn() as c:
+            user=c.execute("SELECT * FROM users WHERE active=1 AND (username=? OR LOWER(email)=LOWER(?))",(username,username)).fetchone() if username else None
         if user and check_password_hash(user["password_hash"],password):
+            with identity_conn() as c:
+                c.execute("UPDATE users SET last_login_at=?,last_login_ip=? WHERE id=?",(now_iso(),client_ip(),user["id"]))
             session.clear(); session["user_id"]=user["id"]
             target=request.args.get("next","")
             return redirect(target if target.startswith("/") and not target.startswith("//") else url_for("dashboard"))
@@ -383,20 +423,29 @@ def register():
     error=""
     if request.method=="POST":
         username=valid_username(request.form.get("username")); password=request.form.get("password",""); confirmation=request.form.get("confirmation","")
+        email=str(request.form.get("email") or "").strip().lower()[:160]
+        display_name=str(request.form.get("display_name") or "").strip()[:80]
         if not username: error="نام کاربری باید حداقل ۳ حرف و فقط شامل حروف انگلیسی، عدد یا ایمیل باشد."
+        elif email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email): error="ایمیل واردشده معتبر نیست."
         elif REGISTRATION_CODE and not _same(request.form.get("invite_code",""),REGISTRATION_CODE): error="کد دعوت معتبر نیست."
         elif len(password)<10: error="رمز عبور باید حداقل ۱۰ کاراکتر باشد."
         elif password!=confirmation: error="تکرار رمز عبور یکسان نیست."
         else:
             try:
                 with identity_conn() as c:
-                    cur=c.execute("INSERT INTO users(username,password_hash,api_key,data_key,created_at) VALUES(?,?,?,?,?)",
-                      (username,generate_password_hash(password),secrets.token_urlsafe(32),secrets.token_hex(12),now_iso()))
+                    if email and c.execute("SELECT 1 FROM users WHERE LOWER(email)=LOWER(?)",(email,)).fetchone():
+                        raise sqlite3.IntegrityError("duplicate email")
+                    created_at=now_iso()
+                    cur=c.execute("""INSERT INTO users(username,password_hash,api_key,data_key,created_at,display_name,email,
+                      registration_ip,registration_user_agent,last_login_at,last_login_ip) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                      (username,generate_password_hash(password),secrets.token_urlsafe(32),secrets.token_hex(12),created_at,
+                       display_name,email,client_ip(),request.headers.get("User-Agent","")[:300],created_at,client_ip()))
                     user_id=cur.lastrowid
                     user=c.execute("SELECT * FROM users WHERE id=?",(user_id,)).fetchone()
                 set_request_user(user); init(); session.clear(); session["user_id"]=user_id
                 return redirect(url_for("dashboard"))
-            except sqlite3.IntegrityError: error="این نام کاربری قبلاً ثبت شده است."
+            except sqlite3.IntegrityError as exc:
+                error="این ایمیل قبلاً ثبت شده است." if "email" in str(exc).lower() else "این نام کاربری قبلاً ثبت شده است."
     return render_template("auth.html",mode="register",error=error,registration_enabled=True,invite_required=bool(REGISTRATION_CODE))
 
 @app.post("/logout")
@@ -492,7 +541,39 @@ def home(): return render_template("landing.html")
 def about(): return render_template("about.html")
 
 @app.get("/app")
-def dashboard(): return render_template("index.html")
+def dashboard(): return render_template("index.html",is_admin=request_is_admin())
+
+@app.get("/admin")
+def admin_dashboard():
+    if not request_is_admin(): return Response("Admin access required",403)
+    return render_template("admin.html",admin_username=g.user.get("display_name") or g.user.get("username"))
+
+@app.get("/api/admin/users")
+def admin_users():
+    if not request_is_admin(): return jsonify(error="admin access required"),403
+    with identity_conn() as c:
+        rows=c.execute("""SELECT id,username,display_name,email,created_at,updated_at,active,is_admin,data_key,
+          registration_ip,registration_user_agent,last_login_at,last_login_ip
+          FROM users ORDER BY datetime(created_at) DESC,id DESC""").fetchall()
+    users=[]
+    for row in rows:
+        user=dict(row)
+        user.update(user_activity_stats(user))
+        user.pop("data_key",None)
+        user["active"]=bool(user.get("active"))
+        user["is_admin"]=bool(user.get("is_admin"))
+        users.append(user)
+    threshold=datetime.now()-timedelta(days=30)
+    recent=0
+    for user in users:
+        try:
+            if datetime.fromisoformat(str(user.get("created_at") or ""))>=threshold: recent+=1
+        except ValueError: pass
+    return jsonify(users=users,summary={
+      "total":len(users),"active":sum(1 for user in users if user["active"]),
+      "recent":recent,"connected":sum(1 for user in users if int(user.get("accounts") or 0)>0),
+      "trades":sum(int(user.get("trades") or 0) for user in users)
+    },generated_at=now_iso())
 @app.get("/api/health")
 def health():
     with conn() as c:

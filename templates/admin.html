@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0c100e">
+  <meta name="robots" content="noindex,nofollow">
+  <link rel="icon" href="/static/deer.png" type="image/png">
+  <title>مدیریت کاربران · TradeDesk Pro</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="admin-body">
+  <div class="admin-glow admin-glow-one"></div><div class="admin-glow admin-glow-two"></div>
+  <header class="admin-header">
+    <a class="admin-brand" href="/app"><img src="/static/deer.png" alt=""><span><b>TRADEDESK</b><small>ADMIN CONTROL CENTER</small></span></a>
+    <div class="admin-header-actions"><span class="admin-owner"><i></i><span>مدیر سیستم<small>{{ admin_username }}</small></span></span><a class="outline" href="/app">بازگشت به میزکار</a></div>
+  </header>
+  <main class="admin-main">
+    <section class="admin-hero">
+      <div><span class="section-kicker">USER INTELLIGENCE</span><h1>مدیریت کاربران</h1><p>نمای کلی ثبت‌نام‌ها، فعالیت کاربران و اتصال حساب‌های معاملاتی.</p></div>
+      <div class="admin-live"><i></i><span>دیتای زنده<small id="adminUpdatedAt">در حال دریافت…</small></span></div>
+    </section>
+    <section class="admin-stats" aria-label="خلاصه کاربران">
+      <article><span>کل کاربران</span><strong id="adminTotal">—</strong><small>تمام ثبت‌نام‌ها</small></article>
+      <article><span>کاربران فعال</span><strong id="adminActive">—</strong><small>امکان ورود دارند</small></article>
+      <article><span>عضویت ۳۰ روز اخیر</span><strong id="adminRecent">—</strong><small>رشد کاربران</small></article>
+      <article><span>متصل به MT5</span><strong id="adminConnected">—</strong><small>حداقل یک حساب</small></article>
+      <article><span>کل معاملات</span><strong id="adminTrades">—</strong><small>در تمام فضاها</small></article>
+    </section>
+    <section class="admin-panel">
+      <div class="admin-panel-head"><div><span class="section-kicker">REGISTERED USERS</span><h2>فهرست کاربران</h2></div><div class="admin-tools"><label class="admin-search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m16.5 16.5 4 4"></path></svg><input id="adminSearch" type="search" placeholder="جست‌وجوی نام، ایمیل یا IP…"></label><select id="adminStatus"><option value="all">همه وضعیت‌ها</option><option value="active">فعال</option><option value="inactive">غیرفعال</option><option value="connected">متصل به MT5</option></select><button class="outline" id="adminRefresh" type="button">↻ بروزرسانی</button></div></div>
+      <div id="adminLoading" class="admin-loading"><i></i><span>در حال خواندن کاربران…</span></div>
+      <div class="admin-table-wrap" id="adminTableWrap" hidden>
+        <table class="admin-table"><thead><tr><th>کاربر</th><th>ایمیل</th><th>ثبت‌نام</th><th>آخرین ورود</th><th>فعالیت</th><th>وضعیت</th><th></th></tr></thead><tbody id="adminUsers"></tbody></table>
+      </div>
+      <div id="adminEmpty" class="admin-empty" hidden><span>◇</span><b>کاربری پیدا نشد</b><small>عبارت جست‌وجو یا فیلتر را تغییر بده.</small></div>
+    </section>
+  </main>
+  <div class="admin-modal" id="adminUserModal" hidden>
+    <div class="admin-modal-card" role="dialog" aria-modal="true" aria-labelledby="adminModalTitle"><button class="admin-modal-close" type="button" aria-label="بستن">×</button><div id="adminUserDetails"></div></div>
+  </div>
+  <script src="/static/admin.js" defer></script>
+</body>
+</html>
