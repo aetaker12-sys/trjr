@@ -1,5 +1,5 @@
 #property copyright "TradeDesk Pro"
-#property version   "3.18"
+#property version   "3.19"
 #property strict
 
 // TradeDesk Pro MT5 history exporter and context screenshot generator.
@@ -28,8 +28,9 @@ input int             M5BarsBeforeEntry         = 20;
 input int             M5BarsAfterExit           = 12;
 input int             H1BarsBeforeEntry         = 12;
 input int             H1BarsAfterExit           = 8;
-input int             MaximumCandlesInFrame     = 160;
-input int             CaptureScale              = 4;    // Proven v3.14 capture zoom.
+input int             M1VisibleCandles          = 220;  // Wide execution context.
+input int             M5VisibleCandles          = 110;  // Balanced execution context.
+input int             H1VisibleCandles          = 60;   // Close market-structure context.
 input int             ImageWidth                = 1272;
 input int             ImageHeight               = 585;
 input int             RenderDelayMilliseconds   = 700;
@@ -48,7 +49,7 @@ input int             WebTimeoutMilliseconds      = 15000;
 
 const string OUTPUT_FOLDER = "TradeDeskPro";
 const string MANIFEST_FILE = "TradeDeskPro\\history.csv";
-const string CAPTURE_VERSION = "v318";
+const string CAPTURE_VERSION = "v319";
 
 bool g_syncing=false;
 datetime g_last_account_sync=0;
@@ -353,9 +354,26 @@ string TimeframeName(const ENUM_TIMEFRAMES timeframe)
    return(name);
   }
 
+ENUM_TIMEFRAMES EffectiveExecutionTimeframe()
+  {
+   // PERIOD_CURRENT depends on the chart hosting the Expert and previously
+   // produced files named CURRENT. WebSync always needs a deterministic M5
+   // execution view regardless of which chart the user attaches it to.
+   if(ExecutionTimeframe==PERIOD_CURRENT)
+      return(PERIOD_M5);
+   return(ExecutionTimeframe);
+  }
+
+ENUM_TIMEFRAMES EffectiveHigherTimeframe()
+  {
+   if(HigherTimeframe==PERIOD_CURRENT)
+      return(PERIOD_H1);
+   return(HigherTimeframe);
+  }
+
 ENUM_TIMEFRAMES ChooseTimeframe(const datetime open_time,const datetime close_time)
   {
-   return(ExecutionTimeframe);
+   return(EffectiveExecutionTimeframe());
   }
 
 string SelectedTemplateName()
@@ -411,6 +429,98 @@ void RemoveStalePriceTimeObjects(const long chart_id)
       if(!IsScreenObject(type))
          ObjectDelete(chart_id,name);
      }
+  }
+
+int TargetVisibleCandles(const ENUM_TIMEFRAMES timeframe)
+  {
+   if(timeframe==PERIOD_M1)
+      return((int)MathMax(30,M1VisibleCandles));
+   if(timeframe==PERIOD_H1)
+      return((int)MathMax(30,H1VisibleCandles));
+   return((int)MathMax(30,M5VisibleCandles));
+  }
+
+int SelectScaleForVisibleCandles(const long chart_id,const int required_bars,
+                                 const int target_bars)
+  {
+   int best_scale=0;
+   int best_difference=2147483647;
+   bool found=false;
+
+   // CHART_SCALE is discrete and its actual candle count also depends on the
+   // terminal window and template panel width. Measure the rendered chart
+   // instead of assuming that a scale number means the same visual result.
+   for(int candidate=5;candidate>=0;candidate--)
+     {
+      ChartSetInteger(chart_id,CHART_SCALE,candidate);
+      ChartRedraw(chart_id);
+      Sleep(140);
+      int applied_scale=(int)ChartGetInteger(chart_id,CHART_SCALE);
+      if(applied_scale!=candidate)
+         continue;
+      int visible=(int)ChartGetInteger(chart_id,CHART_VISIBLE_BARS);
+      if(visible<=0 || visible<required_bars)
+         continue;
+      int difference=(int)MathAbs(visible-target_bars);
+      if(!found || difference<best_difference)
+        {
+         found=true;
+         best_scale=candidate;
+         best_difference=difference;
+        }
+     }
+
+   ChartSetInteger(chart_id,CHART_SCALE,best_scale);
+   ChartRedraw(chart_id);
+   Sleep(220);
+   return(best_scale);
+  }
+
+bool CenterAndVerifyViewport(const long chart_id,const int center_shift,
+                             const int scale,int &first_visible,int &visible_bars,
+                             int &newest_shift)
+  {
+   first_visible=-1;
+   visible_bars=0;
+   newest_shift=0;
+
+   ChartSetInteger(chart_id,CHART_SCALE,scale);
+   ChartNavigate(chart_id,CHART_END,-center_shift);
+   ChartRedraw(chart_id);
+   Sleep(RenderDelayMilliseconds);
+
+   // Indicators/templates can update the chart asynchronously. Re-apply both
+   // zoom and center until the measured viewport is stable.
+   for(int attempt=0;attempt<5;attempt++)
+     {
+      ChartSetInteger(chart_id,CHART_SCALE,scale);
+      ChartRedraw(chart_id);
+      Sleep(180);
+      if((int)ChartGetInteger(chart_id,CHART_SCALE)!=scale)
+         continue;
+      first_visible=(int)ChartGetInteger(chart_id,CHART_FIRST_VISIBLE_BAR);
+      visible_bars=(int)ChartGetInteger(chart_id,CHART_VISIBLE_BARS);
+      if(first_visible<0 || visible_bars<=0)
+         continue;
+
+      int actual_center=first_visible-visible_bars/2;
+      int correction=actual_center-center_shift;
+      if(MathAbs(correction)<=1)
+        {
+         newest_shift=(int)MathMax(0,first_visible-visible_bars+1);
+         return(true);
+        }
+      ChartNavigate(chart_id,CHART_CURRENT_POS,correction);
+      ChartRedraw(chart_id);
+      Sleep(220);
+     }
+
+   if(first_visible>=0 && visible_bars>0)
+     {
+      newest_shift=(int)MathMax(0,first_visible-visible_bars+1);
+      return(true);
+     }
+   return(false);
   }
 
 void StyleObject(const long chart_id,const string name,const color clr,const int width=1)
@@ -566,11 +676,14 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
 
    bool result=false;
    ChartSetInteger(chart_id,CHART_BRING_TO_TOP,false);
+   // ChartOpen already uses the trade symbol/timeframe. Set it before applying
+   // the template so indicator reinitialization cannot overwrite our viewport
+   // after the zoom and navigation have been calculated.
+   ChartSetSymbolPeriod(chart_id,record.symbol,timeframe);
    string template_name=SelectedTemplateName();
    if(template_name!="")
       ChartApplyTemplate(chart_id,template_name);
-   Sleep(RenderDelayMilliseconds);
-   ChartSetSymbolPeriod(chart_id,record.symbol,timeframe);
+   Sleep(RenderDelayMilliseconds*2);
    ChartSetInteger(chart_id,CHART_AUTOSCROLL,false);
    ChartSetInteger(chart_id,CHART_SHIFT,false);
    ChartSetInteger(chart_id,CHART_MODE,CHART_CANDLES);
@@ -583,48 +696,23 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
    int left_shift=(int)MathMin(bars_total-1,open_shift+MathMax(0,bars_before));
    int right_shift=(int)MathMax(0,exit_shift-available_after);
    int required_bars=(int)MathMax(1,left_shift-right_shift+1);
-   int center_shift=(left_shift+right_shift)/2;
+   int trade_bars=(int)MathMax(1,open_shift-exit_shift+1);
+   required_bars=(int)MathMax(required_bars,trade_bars+MathMax(12,trade_bars/3));
+   int center_shift=(open_shift+exit_shift)/2;
 
-   int host_scale=(int)ChartGetInteger(0,CHART_SCALE);
-   int scale=(CaptureScale>=0 ? (int)MathMin(5,CaptureScale) : host_scale);
-   scale=(int)MathMax(0,MathMin(5,scale));
-   for(int candidate=scale;candidate>=0;candidate--)
-     {
-      ChartSetInteger(chart_id,CHART_SCALE,candidate);
-      ChartRedraw(chart_id);
-      Sleep(100);
-      int visible=(int)ChartGetInteger(chart_id,CHART_VISIBLE_BARS);
-      scale=candidate;
-      if(visible>=required_bars)
-         break;
-     }
+   int target_bars=TargetVisibleCandles(timeframe);
+   target_bars=(int)MathMax(target_bars,required_bars);
+   int scale=SelectScaleForVisibleCandles(chart_id,required_bars,target_bars);
 
-   ChartNavigate(chart_id,CHART_END,-center_shift);
-   ChartRedraw(chart_id);
-   Sleep(RenderDelayMilliseconds);
-
-   int first_visible=(int)ChartGetInteger(chart_id,CHART_FIRST_VISIBLE_BAR);
-   int visible_bars=(int)ChartGetInteger(chart_id,CHART_VISIBLE_BARS);
-   if(first_visible<0 || visible_bars<=0)
+   int first_visible=-1,visible_bars=0,newest_shift=0;
+   if(!CenterAndVerifyViewport(chart_id,center_shift,scale,
+                               first_visible,visible_bars,newest_shift))
      {
       Print("TradeDesk Pro: invalid viewport for position ",record.position_id);
       ChartClose(chart_id);
       return(false);
      }
 
-   // Restore the proven v3.14 one-pass navigation correction.
-   int actual_center=first_visible-visible_bars/2;
-   int correction=actual_center-center_shift;
-   if(MathAbs(correction)>1)
-     {
-      ChartNavigate(chart_id,CHART_CURRENT_POS,correction);
-      ChartRedraw(chart_id);
-      Sleep(RenderDelayMilliseconds);
-      first_visible=(int)ChartGetInteger(chart_id,CHART_FIRST_VISIBLE_BAR);
-      visible_bars=(int)ChartGetInteger(chart_id,CHART_VISIBLE_BARS);
-     }
-
-   int newest_shift=(int)MathMax(0,first_visible-visible_bars+1);
    datetime visible_from=iTime(record.symbol,timeframe,first_visible);
    datetime visible_to=iTime(record.symbol,timeframe,newest_shift)+seconds;
    if(visible_from==0 || visible_to==0 ||
@@ -653,6 +741,37 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
    ChartRedraw(chart_id);
    Sleep(RenderDelayMilliseconds);
 
+   // The template has now fully rendered. Lock the measured candle count and
+   // trade midpoint one last time, then calculate the vertical range from that
+   // exact final viewport. This is what keeps gold, indices, FX and crypto
+   // visually consistent despite their different prices and volatility.
+   if(!CenterAndVerifyViewport(chart_id,center_shift,scale,
+                               first_visible,visible_bars,newest_shift))
+     {
+      ChartClose(chart_id);
+      return(false);
+     }
+   visible_from=iTime(record.symbol,timeframe,first_visible);
+   visible_to=iTime(record.symbol,timeframe,newest_shift)+seconds;
+   if(visible_from==0 || visible_to==0 ||
+      open_shift>first_visible || exit_shift<newest_shift ||
+      !CalculateVisiblePriceRange(record.symbol,timeframe,visible_from,visible_to,
+                                  record,minimum,maximum))
+     {
+      Print("TradeDesk Pro: final viewport validation failed for position ",record.position_id);
+      ChartClose(chart_id);
+      return(false);
+     }
+   ChartSetInteger(chart_id,CHART_SCALE,scale);
+   ChartSetInteger(chart_id,CHART_SCALEFIX,true);
+   ChartSetDouble(chart_id,CHART_FIXED_MIN,minimum);
+   ChartSetDouble(chart_id,CHART_FIXED_MAX,maximum);
+   ChartRedraw(chart_id);
+   Print("TradeDesk Pro: capture viewport symbol=",record.symbol,
+         " frame=",timeframe_name," target=",target_bars,
+         " visible=",visible_bars," scale=",scale,
+         " first=",first_visible," newest=",newest_shift);
+
    string local_path=OUTPUT_FOLDER+"\\"+filename;
    FileDelete(local_path,0);
    ResetLastError();
@@ -680,28 +799,32 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
 
 bool CaptureTrade(const TradeRecord &record,string &screenshots,string &timeframe_name)
   {
+   ENUM_TIMEFRAMES execution_timeframe=EffectiveExecutionTimeframe();
+   ENUM_TIMEFRAMES higher_timeframe=EffectiveHigherTimeframe();
    string m1="",primary="",higher="";
-   bool m1_ok=(CaptureM1 && ExecutionTimeframe!=PERIOD_M1 && HigherTimeframe!=PERIOD_M1 && CaptureTradeAt(record,PERIOD_M1,M1BarsBeforeEntry,M1BarsAfterExit,m1));
-   bool primary_ok=CaptureTradeAt(record,ExecutionTimeframe,M5BarsBeforeEntry,M5BarsAfterExit,primary);
-   bool higher_ok=(HigherTimeframe==ExecutionTimeframe ? primary_ok : CaptureTradeAt(record,HigherTimeframe,H1BarsBeforeEntry,H1BarsAfterExit,higher));
+   bool m1_ok=(CaptureM1 && execution_timeframe!=PERIOD_M1 && higher_timeframe!=PERIOD_M1 && CaptureTradeAt(record,PERIOD_M1,M1BarsBeforeEntry,M1BarsAfterExit,m1));
+   bool primary_ok=CaptureTradeAt(record,execution_timeframe,M5BarsBeforeEntry,M5BarsAfterExit,primary);
+   bool higher_ok=(higher_timeframe==execution_timeframe ? primary_ok : CaptureTradeAt(record,higher_timeframe,H1BarsBeforeEntry,H1BarsAfterExit,higher));
    screenshots="";
    if(m1_ok) screenshots=m1;
    if(primary_ok) screenshots+=(screenshots=="" ? "" : ";")+primary;
-   if(HigherTimeframe!=ExecutionTimeframe && higher_ok) screenshots+=(screenshots=="" ? "" : ";")+higher;
-   timeframe_name=TimeframeName(ExecutionTimeframe);
+   if(higher_timeframe!=execution_timeframe && higher_ok) screenshots+=(screenshots=="" ? "" : ";")+higher;
+   timeframe_name=TimeframeName(execution_timeframe);
    return(m1_ok || primary_ok || higher_ok);
   }
 
 bool ExpectedScreenshotsExist(const TradeRecord &record)
   {
-   string name=StringFormat("position_%I64u_%s_%s_context.png",record.position_id,TimeframeName(ExecutionTimeframe),CAPTURE_VERSION);
+   ENUM_TIMEFRAMES execution_timeframe=EffectiveExecutionTimeframe();
+   ENUM_TIMEFRAMES higher_timeframe=EffectiveHigherTimeframe();
+   string name=StringFormat("position_%I64u_%s_%s_context.png",record.position_id,TimeframeName(execution_timeframe),CAPTURE_VERSION);
    if(!FileIsExist(OUTPUT_FOLDER+"\\"+name,FILE_COMMON)) return(false);
-   if(HigherTimeframe!=ExecutionTimeframe)
+   if(higher_timeframe!=execution_timeframe)
      {
-      name=StringFormat("position_%I64u_%s_%s_context.png",record.position_id,TimeframeName(HigherTimeframe),CAPTURE_VERSION);
+      name=StringFormat("position_%I64u_%s_%s_context.png",record.position_id,TimeframeName(higher_timeframe),CAPTURE_VERSION);
       if(!FileIsExist(OUTPUT_FOLDER+"\\"+name,FILE_COMMON)) return(false);
      }
-   if(CaptureM1 && ExecutionTimeframe!=PERIOD_M1 && HigherTimeframe!=PERIOD_M1)
+   if(CaptureM1 && execution_timeframe!=PERIOD_M1 && higher_timeframe!=PERIOD_M1)
      {
       name=StringFormat("position_%I64u_M1_%s_context.png",record.position_id,CAPTURE_VERSION);
       if(!FileIsExist(OUTPUT_FOLDER+"\\"+name,FILE_COMMON)) return(false);
@@ -856,7 +979,7 @@ bool UploadScreenshot(const ulong position_id,const string filename)
    string base64_data=CharArrayToString(encoded,0,WHOLE_ARRAY,CP_UTF8);
    string upper_filename=filename;
    StringToUpper(upper_filename);
-   string frame=TimeframeName(ExecutionTimeframe);
+   string frame=TimeframeName(EffectiveExecutionTimeframe());
    string prefix=StringFormat("POSITION_%I64u_",position_id);
    int frame_start=StringFind(upper_filename,prefix);
    if(frame_start>=0)
@@ -878,7 +1001,7 @@ bool SyncTradeToWeb(const TradeRecord &record,const string screenshots,const str
       return(false);
    // Version the local marker so a repaired/new server connection gets one safe
    // history replay. The server de-duplicates by account and position ID.
-   string marker="TDPWS318_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+   string marker="TDPWS319_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
    if(!ForceWebResync && GlobalVariableCheck(marker))
       return(true);
    string response;
@@ -957,8 +1080,8 @@ void SyncHistory()
          continue;
       CalculateTradeMetrics(record,balance_snapshots);
 
-      string screenshot="",timeframe_name=TimeframeName(ExecutionTimeframe);
-      string marker="TDPWS318_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+      string screenshot="",timeframe_name=TimeframeName(EffectiveExecutionTimeframe());
+      string marker="TDPWS319_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
       bool needs_work=(!EnableWebSync || ForceWebResync || !GlobalVariableCheck(marker) || !ExpectedScreenshotsExist(record));
       if(needs_work)
         {

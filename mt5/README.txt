@@ -1,4 +1,4 @@
-TradeDesk Pro MT5 Auto Capture (v3.18)
+TradeDesk Pro MT5 Auto Capture (v3.19)
 
 WebSync installation (hosted website)
 1) Use Experts/TradeDeskPro_WebSync.ex5, or compile TradeDeskPro_WebSync.mq5.
@@ -22,18 +22,18 @@ Installation
 Screenshot behavior
 - Each closed position is reconstructed from the history of its actual broker symbol.
 - Every position receives verified M1, M5 and H1 views around the actual entry and exit.
-- Screenshot framing, navigation and zoom use the proven v3.14 capture model.
+- Screenshot framing measures the rendered candle count and re-locks the trade midpoint after the selected template finishes loading.
 - Entry and exit are marked with vertical lines, price lines, arrows, symbol, side, timeframe, and timestamps.
 - The price scale is calculated from the visible candles of the target symbol and includes both execution prices. No symbol-specific price or digit assumptions are used.
 - Screen-anchored template panels and controls are preserved while stale price/time objects are removed.
-- Images are named position_<position-id>_<timeframe>_v318_context.png. The site validates the position id before attaching them.
+- Images are named position_<position-id>_<timeframe>_v319_context.png. The site validates the position id before attaching them.
 - Account balance before/after, account growth inputs, cash risk, risk percentage, used margin, planned R:R, holding time, MFE, and MAE are exported automatically for the performance summary.
 
 Useful inputs
 - M1BarsBeforeEntry / M1BarsAfterExit: wide intraday context around the trade.
 - M5BarsBeforeEntry / M5BarsAfterExit: execution-view context.
 - H1BarsBeforeEntry / H1BarsAfterExit: structure-view context.
-- CaptureScale: the proven v3.14 default is 4 and it zooms out only when the requested context does not fit.
+- M1/M5/H1VisibleCandles: symbol-independent framing targets (220/110/60). The Expert measures the real rendered viewport and selects the closest scale that still contains the complete trade.
 - CaptureM1 / CaptureM5 / CaptureH1: choose the three context frames sent for every closed position.
 - ForceRegenerateScreenshots: one-shot rebuild on attach. It automatically stops forcing after the first synchronization pass.
 - MaximumPositions / HistoryDays: limit history processing time.
