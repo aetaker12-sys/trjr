@@ -1,5 +1,5 @@
 #property copyright "TradeDesk Pro"
-#property version   "3.19"
+#property version   "3.21"
 #property strict
 
 // TradeDesk Pro MT5 history exporter and context screenshot generator.
@@ -31,6 +31,7 @@ input int             H1BarsAfterExit           = 8;
 input int             M1VisibleCandles          = 220;  // Wide execution context.
 input int             M5VisibleCandles          = 110;  // Balanced execution context.
 input int             H1VisibleCandles          = 60;   // Close market-structure context.
+input int             TradeRightSpacePercent    = 50;   // 50 keeps a just-closed trade in the center.
 input int             ImageWidth                = 1272;
 input int             ImageHeight               = 585;
 input int             RenderDelayMilliseconds   = 700;
@@ -49,7 +50,7 @@ input int             WebTimeoutMilliseconds      = 15000;
 
 const string OUTPUT_FOLDER = "TradeDeskPro";
 const string MANIFEST_FILE = "TradeDeskPro\\history.csv";
-const string CAPTURE_VERSION = "v319";
+const string CAPTURE_VERSION = "v321";
 
 bool g_syncing=false;
 datetime g_last_account_sync=0;
@@ -440,6 +441,14 @@ int TargetVisibleCandles(const ENUM_TIMEFRAMES timeframe)
    return((int)MathMax(30,M5VisibleCandles));
   }
 
+double EffectiveTradeRightSpacePercent()
+  {
+   // MT5 supports a chart-shift range of 10..50 percent. At 50 percent the
+   // newest available candle is drawn in the horizontal center, so a trade
+   // closed on the current candle no longer sticks to the right-hand edge.
+   return(MathMax(10.0,MathMin(50.0,(double)TradeRightSpacePercent)));
+  }
+
 int SelectScaleForVisibleCandles(const long chart_id,const int required_bars,
                                  const int target_bars)
   {
@@ -685,7 +694,8 @@ bool CaptureTradeAt(const TradeRecord &record,const ENUM_TIMEFRAMES timeframe,
       ChartApplyTemplate(chart_id,template_name);
    Sleep(RenderDelayMilliseconds*2);
    ChartSetInteger(chart_id,CHART_AUTOSCROLL,false);
-   ChartSetInteger(chart_id,CHART_SHIFT,false);
+   ChartSetInteger(chart_id,CHART_SHIFT,true);
+   ChartSetDouble(chart_id,CHART_SHIFT_SIZE,EffectiveTradeRightSpacePercent());
    ChartSetInteger(chart_id,CHART_MODE,CHART_CANDLES);
    ChartSetInteger(chart_id,CHART_SCALEFIX_11,false);
    ChartSetInteger(chart_id,CHART_SCALE_PT_PER_BAR,false);
@@ -1001,7 +1011,7 @@ bool SyncTradeToWeb(const TradeRecord &record,const string screenshots,const str
       return(false);
    // Version the local marker so a repaired/new server connection gets one safe
    // history replay. The server de-duplicates by account and position ID.
-   string marker="TDPWS319_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+   string marker="TDPWS321_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
    if(!ForceWebResync && GlobalVariableCheck(marker))
       return(true);
    string response;
@@ -1081,7 +1091,7 @@ void SyncHistory()
       CalculateTradeMetrics(record,balance_snapshots);
 
       string screenshot="",timeframe_name=TimeframeName(EffectiveExecutionTimeframe());
-      string marker="TDPWS319_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
+      string marker="TDPWS321_"+IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN))+"_"+IntegerToString((long)record.position_id);
       bool needs_work=(!EnableWebSync || ForceWebResync || !GlobalVariableCheck(marker) || !ExpectedScreenshotsExist(record));
       if(needs_work)
         {

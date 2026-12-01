@@ -1,4 +1,4 @@
-TradeDesk Pro MT5 Auto Capture (v3.19)
+TradeDesk Pro MT5 Auto Capture (v3.21)
 
 WebSync installation (hosted website)
 1) Use Experts/TradeDeskPro_WebSync.ex5, or compile TradeDeskPro_WebSync.mq5.
@@ -8,6 +8,11 @@ WebSync installation (hosted website)
 5) In MT5 open Tools -> Options -> Expert Advisors, enable WebRequest and add only the website origin, for example:
    https://aminmrp.pythonanywhere.com
 6) The Expert sends closed positions and their M5/H1 screenshots directly over HTTPS. Repeated scans are idempotent and do not create duplicate trades.
+
+Screenshot framing (v3.21)
+- TradeRightSpacePercent defaults to 50 and keeps a trade closed on the newest candle in the horizontal center.
+- MT5 accepts values from 10 to 50. Lower values move a newly closed trade closer to the right edge.
+- The Expert rebuilds v3.21 screenshots once in the background; the server still de-duplicates trades by account and position ID.
 
 The hosted WebSync version does not need access to the server filesystem. MT5 must be open only while it is expected to discover and upload newly closed positions. When reopened later, it scans history and uploads positions it has not sent before.
 The Expert also sends the MT5 login, server, broker, currency, leverage, balance and equity. TradeDesk creates or updates the matching connected account automatically and organizes its trades and screenshots under that account.
@@ -26,7 +31,7 @@ Screenshot behavior
 - Entry and exit are marked with vertical lines, price lines, arrows, symbol, side, timeframe, and timestamps.
 - The price scale is calculated from the visible candles of the target symbol and includes both execution prices. No symbol-specific price or digit assumptions are used.
 - Screen-anchored template panels and controls are preserved while stale price/time objects are removed.
-- Images are named position_<position-id>_<timeframe>_v319_context.png. The site validates the position id before attaching them.
+- Images are named position_<position-id>_<timeframe>_v321_context.png. The site validates the position id before attaching them.
 - Account balance before/after, account growth inputs, cash risk, risk percentage, used margin, planned R:R, holding time, MFE, and MAE are exported automatically for the performance summary.
 
 Useful inputs
