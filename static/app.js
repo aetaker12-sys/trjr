@@ -141,5 +141,5 @@ const drop=$("#dropzone");["dragenter","dragover"].forEach(name=>drop.addEventLi
 
 document.addEventListener("keydown",event=>{if(event.key==="Escape"){closeImage();closeModal()}});$("#modal").onclick=event=>{if(event.target.id==="modal")closeModal()};
 if("ResizeObserver" in window){const observer=new ResizeObserver(()=>requestAnimationFrame(()=>drawEquity(state.trades)));observer.observe($("#equity").parentElement)}else window.addEventListener("resize",()=>drawEquity(state.trades));
-$("#welcomeDate").textContent=new Date().toLocaleDateString(state.lang==="fa"?"fa-IR":"en-US",{weekday:"long",year:"numeric",month:"long",day:"numeric"});$("#year").textContent=new Date().getFullYear();
+const welcomeDate=$("#welcomeDate");if(welcomeDate)welcomeDate.textContent=new Date().toLocaleDateString(state.lang==="fa"?"fa-IR":"en-US",{weekday:"long",year:"numeric",month:"long",day:"numeric"});$("#year").textContent=new Date().getFullYear();
 applyPreferences();loadImports();refresh().then(()=>{const requested=Number(new URLSearchParams(location.search).get("trade"));if(requested)detail(requested)});syncMT5(false);setInterval(()=>syncMT5(false),30000);
