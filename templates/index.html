@@ -3,15 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#0c100e">
+  <meta name="theme-color" content="#120f0c">
   <meta name="description" content="TradeDesk Pro — private professional trading journal">
   <link rel="manifest" href="/static/manifest.webmanifest">
   <link rel="icon" href="/static/deer.png" type="image/png">
   <link rel="apple-touch-icon" href="/static/deer.png">
   <title>TradeDesk Pro</title>
-  <link rel="stylesheet" href="/static/style.css?v=324">
+  <link rel="stylesheet" href="/static/style.css?v=325">
+  <link rel="stylesheet" href="/static/field-ledger.css?v=325">
 </head>
-<body>
+<body data-design-system="field-ledger">
   <div class="ambient ambient-one"></div><div class="ambient ambient-two"></div>
   <aside class="sidebar" id="sidebar">
     <div class="brand"><span class="brand-mark"><img src="/static/deer.png" alt="TradeDesk deer logo"></span><div><b>TRADEDESK</b><small>TRADING OS</small></div><button class="sidebar-collapse" id="sidebarCollapse">‹</button></div>
@@ -33,7 +34,7 @@
       <button data-page="plans" data-min-level="advanced"><i>⚑</i><span data-fa="پلن و اهداف" data-en="Plans & goals">پلن و اهداف</span></button>
       <button data-page="settings"><i>⚙</i><span data-fa="تنظیمات" data-en="Settings">تنظیمات</span></button>
     </nav>
-    <div class="sidebar-foot"><div class="connection"><span class="live-dot"></span><div><b data-fa="فضای خصوصی" data-en="Private workspace">فضای خصوصی</b><small id="sideHealth">در حال بررسی…</small></div></div><div class="version">v3.24 · SELF HOSTED</div></div>
+    <div class="sidebar-foot"><div class="connection"><span class="live-dot"></span><div><b data-fa="فضای خصوصی" data-en="Private workspace">فضای خصوصی</b><small id="sideHealth">در حال بررسی…</small></div></div><div class="version">v3.25 · FIELD LEDGER</div></div>
   </aside>
   <main>
     <header class="topbar"><div class="title-row"><button id="menuToggle" class="iconbtn menu-toggle">☰</button><div><div class="crumb">TRADEDESK / <span id="crumb">DASHBOARD</span></div><h1 id="heading">میزکار</h1></div></div><span class="tehran-clock" title="Asia/Tehran"><i>◷</i><span><small data-fa="وقت تهران" data-en="Tehran time">وقت تهران</small><b id="tehranClock">--:--:--</b></span></span><div class="header-center"><select id="accountSelector"><option value="">همه حساب‌ها</option></select><span class="market-status"><i class="live-dot"></i><span id="marketStatus">بازارها</span></span></div><div class="actions"><div class="level-switch"><button data-level="simple">ساده</button><button data-level="advanced">پیشرفته</button><button data-level="professional">حرفه‌ای</button></div><button id="theme" class="iconbtn">◐</button><button id="language" class="langbtn">EN</button><button class="primary new-trade" onclick="openAdd()">＋ <span data-fa="معامله جدید" data-en="New trade">معامله جدید</span></button></div></header>

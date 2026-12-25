@@ -25,7 +25,7 @@ jobs:
           test -n "$PA_TOKEN"
           files=(
             app.py intelligence.py
-            static/pro.js static/style.css static/sw.js
+            static/pro.js static/style.css static/field-ledger.css static/sw.js
             templates/auth.html templates/index.html
             CHANGELOG.md
           )
@@ -55,3 +55,5 @@ jobs:
             https://aminmrp.pythonanywhere.com/static/pro.js | grep -q 'v3.24 Trader Intelligence Lab'
           curl --fail --silent --show-error --retry 4 --retry-delay 4 \
             https://aminmrp.pythonanywhere.com/login | grep -q 'remember-login'
+          curl --fail --silent --show-error --retry 4 --retry-delay 4 \
+            https://aminmrp.pythonanywhere.com/static/field-ledger.css | grep -q 'TradeDesk Field Ledger'

@@ -52,6 +52,8 @@ class DeploymentTests(unittest.TestCase):
         response = self.client.get("/app", headers=self.basic_header())
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"TradeDesk Pro", response.data)
+        self.assertIn(b'data-design-system="field-ledger"', response.data)
+        self.assertIn(b'/static/field-ledger.css?v=325', response.data)
 
     def test_authentication_can_be_disabled(self):
         original = application.AUTH_ENABLED
