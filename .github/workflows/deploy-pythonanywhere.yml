@@ -50,4 +50,8 @@ jobs:
         run: |
           sleep 8
           curl --fail --silent --show-error --retry 4 --retry-delay 4 \
-            https://aminmrp.pythonanywhere.com/healthz
+            https://aminmrp.pythonanywhere.com/healthz | grep -q '"status":"ok"'
+          curl --fail --silent --show-error --retry 4 --retry-delay 4 \
+            https://aminmrp.pythonanywhere.com/static/pro.js | grep -q 'v3.24 Trader Intelligence Lab'
+          curl --fail --silent --show-error --retry 4 --retry-delay 4 \
+            https://aminmrp.pythonanywhere.com/login | grep -q 'remember-login'
