@@ -425,6 +425,66 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(public.status_code, 200)
         self.assertIn(b"TradeDesk", public.data)
 
+    def test_remember_me_creates_a_persistent_session_cookie(self):
+        original=(application.MULTIUSER_ENABLED,application.app.secret_key)
+        application.MULTIUSER_ENABLED=True; application.app.secret_key="remember-me-test-secret"
+        try:
+            remembered=application.app.test_client().post("/login",data={
+              "username":"test-user","password":"test-password","remember":"1"
+            })
+            session_cookie=remembered.headers.getlist("Set-Cookie")[0]
+            self.assertEqual(remembered.status_code,302)
+            self.assertIn("Expires=",session_cookie)
+            self.assertIn("HttpOnly",session_cookie)
+            self.assertIn("SameSite=Lax",session_cookie)
+            temporary=application.app.test_client().post("/login",data={
+              "username":"test-user","password":"test-password"
+            })
+            self.assertNotIn("Expires=",temporary.headers.getlist("Set-Cookie")[0])
+        finally:
+            application.MULTIUSER_ENABLED,application.app.secret_key=original
+
+    def test_trader_intelligence_coach_specs_and_strategy_versions(self):
+        headers=self.basic_header(); suffix=uuid.uuid4().hex[:8]
+        for index,profit in enumerate((-25,-12,-8,18,24,31,17,22)):
+            saved=self.client.post("/api/trades",headers=headers,json={
+              "ticket":f"intel-{suffix}-{index}","symbol":"XAUUSD","side":"BUY",
+              "setup":"London Pullback","session":"London","profit":profit,
+              "commission":-1,"swap":0,"risk_percent":1,"open_time":f"2026-12-01 10:{index:02d}:00",
+              "close_time":f"2026-12-01 10:{index+1:02d}:00","source":"manual"
+            })
+            self.assertEqual(saved.status_code,200)
+        intelligence=self.client.get("/api/intelligence",headers=headers)
+        self.assertEqual(intelligence.status_code,200)
+        self.assertEqual(intelligence.json["monte_carlo"]["runs"],500)
+        self.assertIn("win_rate_ci",intelligence.json["confidence"]["overall"])
+        self.assertIn("checks",intelligence.json["data_quality"])
+        context=self.client.get("/api/assistant/context",headers=headers)
+        self.assertEqual(context.json["scope"],"read-only historical journal analysis")
+        coach=self.client.post("/api/ai-coach",headers=headers,json={"question":"ریسک و افت حسابم چطور است؟"})
+        self.assertEqual(coach.status_code,200)
+        self.assertIn("answer",coach.json)
+
+        spec=self.client.post("/api/instrument-specs",headers=headers,json={
+          "symbol":"XAUUSD","asset_class":"Metal","contract_size":100,"tick_size":.01,"tick_value":1
+        })
+        self.assertEqual(spec.status_code,200)
+        self.assertTrue(any(row["symbol"]=="XAUUSD" for row in self.client.get("/api/instrument-specs",headers=headers).json))
+        self.assertTrue(any(row["symbol"]=="XAUUSD" for row in self.client.get("/api/assistant/context",headers=headers).json["instrument_specs"]))
+        playbook=self.client.post("/api/playbooks",headers=headers,json={
+          "name":"Versioned "+suffix,"description":"Initial","rules":["Wait for confirmation"]
+        })
+        self.assertEqual(playbook.status_code,200)
+        playbook_id=next(row["id"] for row in self.client.get("/api/playbooks",headers=headers).json if row["name"]=="Versioned "+suffix)
+        version=self.client.post("/api/strategy-versions",headers=headers,json={"playbook_id":playbook_id,"description":"Refined rules"})
+        self.assertEqual(version.json["version"],1)
+        version_id=next(row["id"] for row in self.client.get("/api/strategy-versions",headers=headers).json if row["playbook_id"]==playbook_id)
+        linked=self.client.post("/api/trades",headers=headers,json={
+          "ticket":"version-linked-"+suffix,"symbol":"EURUSD","profit":5,"strategy_version_id":version_id
+        })
+        linked_row=next(row for row in self.client.get("/api/trades",headers=headers).json if row["id"]==linked.json["id"])
+        self.assertEqual(linked_row["strategy_version_id"],version_id)
+
 
 if __name__ == "__main__":
     unittest.main()

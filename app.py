@@ -55,7 +55,8 @@ app.config["MAX_CONTENT_LENGTH"]=int(os.environ.get("TRADEDESK_MAX_UPLOAD_MB","3
 app.secret_key=os.environ.get("TRADEDESK_SECRET_KEY") or (secrets.token_hex(32) if ENVIRONMENT!="production" else "")
 if MULTIUSER_ENABLED and ENVIRONMENT=="production" and not app.secret_key:
     raise RuntimeError("Production multi-user mode requires TRADEDESK_SECRET_KEY")
-app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=ENVIRONMENT=="production")
+app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=ENVIRONMENT=="production",
+  PERMANENT_SESSION_LIFETIME=timedelta(days=max(1,int(os.environ.get("TRADEDESK_REMEMBER_DAYS","30")))),SESSION_REFRESH_EACH_REQUEST=True)
 if os.environ.get("TRADEDESK_TRUST_PROXY","").lower() in ("1","true","yes"):
     app.wsgi_app=ProxyFix(app.wsgi_app,x_for=1,x_proto=1,x_host=1)
 
@@ -281,6 +282,20 @@ def init():
           FOREIGN KEY(run_id) REFERENCES backtest_runs(id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS coach_links(
           token TEXT PRIMARY KEY, expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS account_snapshots(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, snapshot_time TEXT NOT NULL,
+          balance REAL DEFAULT 0, equity REAL DEFAULT 0, credit REAL DEFAULT 0,
+          deposits REAL DEFAULT 0, withdrawals REAL DEFAULT 0, currency TEXT DEFAULT 'USD', source TEXT DEFAULT 'MT5',
+          FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS instrument_specs(
+          symbol TEXT PRIMARY KEY, asset_class TEXT DEFAULT '', contract_size REAL DEFAULT 1,
+          tick_size REAL DEFAULT 0, tick_value REAL DEFAULT 0, base_currency TEXT DEFAULT '',
+          quote_currency TEXT DEFAULT 'USD', updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS strategy_versions(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, playbook_id INTEGER NOT NULL, version INTEGER NOT NULL,
+          description TEXT DEFAULT '', rules TEXT DEFAULT '[]', valid_from TEXT DEFAULT '', valid_to TEXT DEFAULT '',
+          created_at TEXT NOT NULL, UNIQUE(playbook_id,version),
+          FOREIGN KEY(playbook_id) REFERENCES playbooks(id) ON DELETE CASCADE);
         """)
         # Migrate older local databases without deleting existing records.
         existing={r[1] for r in c.execute("PRAGMA table_info(trades)").fetchall()}
@@ -296,7 +311,8 @@ def init():
           ,"import_batch_id":"INTEGER DEFAULT NULL", "import_confidence":"REAL DEFAULT 1",
           "account_name":"TEXT DEFAULT ''", "broker":"TEXT DEFAULT ''",
           "account_id":"INTEGER DEFAULT NULL", "bookmarked":"INTEGER DEFAULT 0",
-          "deleted_at":"TEXT DEFAULT NULL", "broker_ticket":"TEXT DEFAULT ''"
+          "deleted_at":"TEXT DEFAULT NULL", "broker_ticket":"TEXT DEFAULT ''", "strategy_version_id":"INTEGER DEFAULT NULL",
+          "fx_rate":"REAL DEFAULT 1", "contract_multiplier":"REAL DEFAULT 1"
         }.items():
           if name not in existing: c.execute(f"ALTER TABLE trades ADD COLUMN {name} {decl}")
         notes_existing={r[1] for r in c.execute("PRAGMA table_info(notes)").fetchall()}
@@ -411,7 +427,8 @@ def login():
         if user and check_password_hash(user["password_hash"],password):
             with identity_conn() as c:
                 c.execute("UPDATE users SET last_login_at=?,last_login_ip=? WHERE id=?",(now_iso(),client_ip(),user["id"]))
-            session.clear(); session["user_id"]=user["id"]
+            remember=request.form.get("remember") in ("1","true","on","yes")
+            session.clear(); session.permanent=remember; session["user_id"]=user["id"]
             target=request.args.get("next","")
             return redirect(target if target.startswith("/") and not target.startswith("//") else url_for("dashboard"))
         error="نام کاربری یا رمز عبور نادرست است."
@@ -595,7 +612,7 @@ def get_trades():
 @app.post("/api/trades")
 def save_trade():
     d=request.get_json(force=True)
-    fields=["ticket","broker_ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","setup","session","tags","thesis","review","emotion_before","emotion_after","mistake","rating","source","market_condition","confidence","plan_followed","risk_percent","rr_planned","duration_minutes","news_context","entry_reason","exit_reason","trade_status","balance_before","balance_after","risk_amount","margin_used","emotion_during","entry_trigger","exit_type","mistake_category","execution_grade","confluence_score","mfe","mae","account_id"]
+    fields=["ticket","broker_ticket","position_id","symbol","timeframe","side","volume","open_time","close_time","entry","exit","sl","tp","profit","commission","swap","setup","session","tags","thesis","review","emotion_before","emotion_after","mistake","rating","source","market_condition","confidence","plan_followed","risk_percent","rr_planned","duration_minutes","news_context","entry_reason","exit_reason","trade_status","balance_before","balance_after","risk_amount","margin_used","emotion_during","entry_trigger","exit_type","mistake_category","execution_grade","confluence_score","mfe","mae","account_id","strategy_version_id","fx_rate","contract_multiplier"]
     if not d.get("account_id"):
         with conn() as c:
             account=c.execute("SELECT id FROM accounts ORDER BY is_default DESC,id LIMIT 1").fetchone()
@@ -603,7 +620,7 @@ def save_trade():
     vals=[]
     for f in fields:
         v=d.get(f)
-        if f in ("volume","entry","exit","sl","tp","profit","commission","swap","rating","balance_before","balance_after","risk_amount","margin_used","confluence_score","mfe","mae","account_id"):
+        if f in ("volume","entry","exit","sl","tp","profit","commission","swap","rating","balance_before","balance_after","risk_amount","margin_used","confluence_score","mfe","mae","account_id","strategy_version_id","fx_rate","contract_multiplier"):
             try: v=float(v or 0)
             except: v=0
         vals.append(v)
@@ -618,7 +635,7 @@ def save_trade():
     return jsonify(ok=True,id=trade_id)
 @app.patch("/api/trades/<int:tid>")
 def update_trade(tid):
-    d=request.get_json(force=True); allowed=["setup","session","timeframe","tags","thesis","review","emotion_before","emotion_after","mistake","rating","screenshot","market_condition","confidence","plan_followed","risk_percent","rr_planned","duration_minutes","news_context","entry_reason","exit_reason","trade_status","balance_before","balance_after","risk_amount","margin_used","emotion_during","entry_trigger","exit_type","mistake_category","execution_grade","confluence_score","mfe","mae","account_id","bookmarked"]
+    d=request.get_json(force=True); allowed=["setup","session","timeframe","tags","thesis","review","emotion_before","emotion_after","mistake","rating","screenshot","market_condition","confidence","plan_followed","risk_percent","rr_planned","duration_minutes","news_context","entry_reason","exit_reason","trade_status","balance_before","balance_after","risk_amount","margin_used","emotion_during","entry_trigger","exit_type","mistake_category","execution_grade","confluence_score","mfe","mae","account_id","strategy_version_id","fx_rate","contract_multiplier","bookmarked"]
     sets=[]; vals=[]
     for k in allowed:
         if k in d: sets.append(k+"=?"); vals.append(d[k])
@@ -675,10 +692,23 @@ def upsert_mt5_account(c,d):
         cur=c.execute("""INSERT INTO accounts(name,broker,currency,initial_balance,color,is_default,created_at,mt_login,mt_server,mt_company,mt_name,account_type,leverage,last_balance,last_equity,last_sync_at,auto_detected)
           VALUES(?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,1)""",
           (name,company,currency,balance,"#c79a3b",now,login,server,company,mt_name,str(d.get("account_type") or "MT5"),leverage,balance,equity,now))
-        return cur.lastrowid
+        account_id=cur.lastrowid
+        record_account_snapshot(c,account_id,d,currency)
+        return account_id
     c.execute("""UPDATE accounts SET broker=?,currency=?,mt_company=?,mt_name=?,account_type=?,leverage=?,last_balance=?,last_equity=?,last_sync_at=?,auto_detected=1 WHERE id=?""",
       (company or row["broker"],currency,company,mt_name,str(d.get("account_type") or "MT5"),leverage,balance,equity,now,row["id"]))
+    record_account_snapshot(c,row["id"],d,currency)
     return row["id"]
+
+def record_account_snapshot(c,account_id,d,currency="USD"):
+    """Keep sparse account-value history for True P&L reconciliation."""
+    balance=to_float(d.get("account_balance")); equity=to_float(d.get("account_equity"))
+    if not account_id or (not balance and not equity): return
+    last=c.execute("SELECT * FROM account_snapshots WHERE account_id=? ORDER BY id DESC LIMIT 1",(account_id,)).fetchone()
+    if last and abs(float(last["balance"] or 0)-balance)<.00001 and abs(float(last["equity"] or 0)-equity)<.00001: return
+    c.execute("""INSERT INTO account_snapshots(account_id,snapshot_time,balance,equity,credit,deposits,withdrawals,currency,source)
+      VALUES(?,?,?,?,?,?,?,?,?)""",(account_id,now_iso(),balance,equity,to_float(d.get("account_credit")),
+      to_float(d.get("account_deposits")),to_float(d.get("account_withdrawals")),currency,"MT5"))
 
 @app.post("/api/mt5/connect")
 def mt5_connect():
@@ -1736,5 +1766,9 @@ def review_report():
     auto_print="<script>addEventListener('load',()=>print())</script>" if request.args.get("print")=="1" else ""
     doc=f'''<!doctype html><html dir="rtl"><head><meta charset="utf-8"><title>TradeDesk Review</title><style>body{{font:14px Arial;background:#f4f1ed;color:#24201d;max-width:1000px;margin:auto;padding:28px}}.cards{{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}}.cards b,article{{background:white;border:1px solid #d8cabe;border-radius:12px;padding:14px}}article{{margin-top:12px}}header{{display:flex;justify-content:space-between}}h2{{margin:0}}.meta{{color:#786b61;margin:8px 0}}.pos{{color:#17815a}}.neg{{color:#b43e42}}.shots{{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}}img{{width:100%;border-radius:8px}}@media print{{body{{padding:0;background:white}}article{{break-inside:avoid}}}}</style></head><body><h1>TradeDesk Professional Review</h1><p>{escape(period)} · {escape(symbol or 'All symbols')}</p>{cards}{''.join(blocks)}{auto_print}</body></html>'''
     response=Response(doc,mimetype="text/html");response.headers["Content-Disposition"]="attachment; filename=tradedesk-review.html" if request.args.get("download")=="1" else "inline";return response
+
+from intelligence import register_intelligence
+register_intelligence(app,conn,rowdict,now_iso,to_float)
+
 if __name__=="__main__":
     app.run(host=os.environ.get("HOST","0.0.0.0"),port=int(os.environ.get("PORT","5050")),debug=False)

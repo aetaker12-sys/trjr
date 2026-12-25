@@ -7,7 +7,7 @@
   <meta name="description" content="ورود و ساخت فضای معاملاتی خصوصی TradeDesk Pro">
   <link rel="icon" href="/static/deer.png" type="image/png">
   <title>ورود · TradeDesk Pro</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=324">
 </head>
 <body class="auth-body">
   <div class="auth-forest" aria-hidden="true"><i></i><i></i><i></i><span class="auth-track">· · · ◇</span></div>
@@ -35,6 +35,7 @@
         <form method="post" action="/login" class="form auth-form">
           <label>نام کاربری یا ایمیل<input name="username" autocomplete="username" minlength="3" maxlength="80" required autofocus placeholder="trader@example.com"></label>
           <label>رمز عبور<input name="password" type="password" autocomplete="current-password" minlength="10" required placeholder="••••••••••"></label>
+          <label class="remember-login"><input name="remember" type="checkbox" value="1" checked><span><b>مرا به خاطر بسپار</b><small>ورود من تا ۳۰ روز روی این دستگاه حفظ شود</small></span></label>
           <button class="primary" type="submit">ورود به میزکار</button>
         </form>
       </div>
